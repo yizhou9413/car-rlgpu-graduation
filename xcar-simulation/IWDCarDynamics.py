@@ -1,22 +1,221 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 
+
+@dataclass(frozen=True)
+class ChassisParams:
+    """Additional 14-DOF parameters in SI units, with approximate XCar-scale defaults."""
+
+    wheel_radius: float = 0.0565  # Fallback for an unset radius in p_body
+    wheel_inertia: float = 0.0024
+    roll_inertia: float = 0.035
+    pitch_inertia: float = 0.05
+    unsprung_mass: tuple[float, float] = (0.20, 0.20)  # Per wheel, (front, rear)
+    spring_rate: tuple[float, float] = (260.0, 260.0)
+    damper_rate: tuple[float, float] = (5.0, 5.0)
+    tyre_vertical_rate: tuple[float, float] = (1800.0, 1800.0)
+    tyre_vertical_damping: tuple[float, float] = (2.0, 2.0)
+    anti_roll_rate: tuple[float, float] = (2.0, 2.0)
+    slip_speed: float = 0.5  # Low-speed slip regularization [m/s]
+    load_sensitivity: float = 0.15
+    front_track: float | None = None
+    rear_track: float | None = None
+    roll_height: float | None = None
+    pitch_height: float | None = None
+    lateral_tyre: tuple[float, float, float] | None = None  # By, Cy, Ey
+    longitudinal_coupling: tuple[float, float] = (12.0, 1.0)  # B_xa, C_xa
+    lateral_coupling: tuple[float, float] = (10.0, 1.0)  # B_yk, C_yk
+    lateral_slip_speed: float = 1.0
+    air_density: float = 1.225
+    drag_area: float = 0.0
+    rolling_resistance: float = 0.0
+    rolling_speed: float = 0.5  # Angular speed for smoothing rolling resistance [rad/s]
+
+
 class IWDCarDynamics(nn.Module):
-    def __init__(self, u, p_body, p_tyre, differentiable=False, disturbance=None, drivetrain="iwd"):
+    def __init__(
+        self, u, p_body, p_tyre, differentiable=False, disturbance=None,
+        drivetrain="iwd", *, chassis=None, road_z=None, road_z_dot=None,
+    ):
         """
-        u: [batch_size, 5] - (delta, omega_fr, omega_fl, omega_rr, omega_rl)
-        p_body: [batch_size, 8] - (lf, lr, m, h, g, Iz, T, wheel_radius)
-        p_tyre: [batch_size, 4] - (B, C, D, E) for Pacejka formula
+        u: [batch_size, 9], front axle center steer angle [rad], four signed
+            wheel torques [N m], four active forces [N, positive up on the body].
+            Wheel quantities use FR, FL, RR, RL throughout. The legacy 5-column
+            command (steer angle and four wheel speeds in m/s) uses the planar model.
+        p_body: [batch_size, 8], (lf, lr, total_mass, h, g, Iz, track, wheel_radius).
+            A zero wheel radius uses the chassis default.
+        p_tyre: [batch_size, 4], (B, C, D, E) for the Pacejka curve. If chassis
+            supplies a separate lateral curve, B, C and E are the longitudinal
+            coefficients and D is the common nominal friction coefficient.
+        road_z, road_z_dot: optional [batch_size, 4] road height and vertical
+            speed for the 14-DOF model. Both default to zero.
         """
         super().__init__()
-        to_param = nn.Parameter if differentiable else lambda x: x
-        self.u = to_param(u)
-        self.p_body = to_param(p_body)
-        self.p_tyre = to_param(p_tyre)
-        self.disturbance = disturbance
+        if u.ndim != 2 or u.shape[1] not in (5, 9):
+            raise ValueError("u must have shape [batch_size, 9] or legacy shape [batch_size, 5]")
+        self.num_states = 24 if u.shape[1] == 9 else 6
+        for name, value in (("u", u), ("p_body", p_body), ("p_tyre", p_tyre)):
+            if differentiable:
+                self.register_parameter(name, nn.Parameter(value))
+            else:
+                self.register_buffer(name, value, persistent=False)
+        self.register_buffer("disturbance", disturbance, persistent=False)
         self.drivetrain = drivetrain
+        if self.num_states == 24:
+            self.chassis = chassis if chassis is not None else ChassisParams()
+            axle_params = (
+                self.chassis.unsprung_mass, self.chassis.spring_rate, self.chassis.damper_rate,
+                self.chassis.tyre_vertical_rate, self.chassis.tyre_vertical_damping,
+            )
+            wheel_params = u.new_tensor([[front, front, rear, rear] for front, rear in axle_params])
+            self.register_buffer("wheel_params", wheel_params, persistent=False)
+            self.register_buffer("road_z", road_z, persistent=False)
+            self.register_buffer("road_z_dot", road_z_dot, persistent=False)
 
     def compute_extended_state(self, s):
+        """Return the 56 planar diagnostics, followed by 18 additional state
+        derivatives and four suspension forces in 14-DOF mode.
+        """
+        return self._evaluate(s, extended=True)
+
+    def _evaluate(self, s, extended):
+        if s.shape != (self.u.shape[0], self.num_states):
+            raise ValueError(f"s must have shape [{self.u.shape[0]}, {self.num_states}]")
+        if self.num_states == 24:
+            return self._compute_14dof(s, extended)
+        planar = self._compute_planar_state(s)
+        return planar if extended else planar[:, :6]
+
+    def _compute_14dof(self, s, extended):
+        p = self.chassis
+        psi, vx, vy, yaw_rate = s[:, 2:6].unbind(1)
+        z, roll, pitch, z_rate, roll_rate, pitch_rate = s[:, 6:12].unbind(1)
+        zu, zu_rate, omega = s[:, 12:24].split(4, dim=1)
+        delta = self.u[:, 0]
+        torque = self.u[:, 1:5]
+        active_force = self.u[:, 5:9]
+        if self.drivetrain == "rwd":
+            torque = torch.cat((torch.zeros_like(torque[:, :2]), torque[:, 2:]), dim=1)
+
+        lf, lr, mass, h, gravity, inertia_z, track, radius = self.p_body.unbind(1)
+        radius = torch.where(radius == 0, p.wheel_radius, radius).unsqueeze(1)
+        unsprung_mass, spring, damper, tyre_spring, tyre_damper = self.wheel_params.unbind(0)
+        sprung_mass = mass - unsprung_mass.sum()
+        wheelbase = lf + lr
+        front_track = track if p.front_track is None else torch.full_like(track, p.front_track)
+        rear_track = track if p.rear_track is None else torch.full_like(track, p.rear_track)
+        half_front_track, half_rear_track = front_track / 2, rear_track / 2
+        roll_height = h if p.roll_height is None else p.roll_height
+        pitch_height = h if p.pitch_height is None else p.pitch_height
+        corner_x = torch.stack((lf, lf, -lr, -lr), dim=1)
+        corner_y = torch.stack((-half_front_track, half_front_track, -half_rear_track, half_rear_track), dim=1)
+
+        # Vertical coordinates are displacements from static equilibrium.
+        corner_z = z[:, None] + corner_y * roll[:, None] - corner_x * pitch[:, None]
+        corner_z_rate = z_rate[:, None] + corner_y * roll_rate[:, None] - corner_x * pitch_rate[:, None]
+        compression = zu - corner_z
+        arb_front = p.anti_roll_rate[0] * (compression[:, 0] - compression[:, 1]) / front_track.square()
+        arb_rear = p.anti_roll_rate[1] * (compression[:, 2] - compression[:, 3]) / rear_track.square()
+        anti_roll_force = torch.stack((arb_front, -arb_front, arb_rear, -arb_rear), dim=1)
+        suspension_force = (
+            spring * compression + damper * (zu_rate - corner_z_rate) + anti_roll_force + active_force
+        )
+
+        static_sprung_front = sprung_mass * gravity * lr / (2 * wheelbase)
+        static_sprung_rear = sprung_mass * gravity * lf / (2 * wheelbase)
+        fz_static = torch.stack(
+            (static_sprung_front, static_sprung_front, static_sprung_rear, static_sprung_rear), dim=1,
+        )
+        fz_static = fz_static + unsprung_mass * gravity[:, None]
+        road_z = 0.0 if self.road_z is None else self.road_z
+        road_z_rate = 0.0 if self.road_z_dot is None else self.road_z_dot
+        fz_dynamic = tyre_spring * (road_z - zu) + tyre_damper * (road_z_rate - zu_rate)
+        fz = (fz_static + fz_dynamic).clamp_min(0)
+
+        # Ackermann geometry from the commanded axle angle, in FR, FL, RR, RL order.
+        sin_delta = wheelbase * torch.sin(delta)
+        cos_delta = wheelbase * torch.cos(delta)
+        steer_offset = half_front_track * torch.sin(delta)
+        delta_fr = torch.atan2(sin_delta, cos_delta + steer_offset)
+        delta_fl = torch.atan2(sin_delta, cos_delta - steer_offset)
+        zero_steer = torch.zeros_like(delta)
+        wheel_delta = torch.stack((delta_fr, delta_fl, zero_steer, zero_steer), dim=1)
+        cos_steer, sin_steer = torch.cos(wheel_delta), torch.sin(wheel_delta)
+        cos_yaw, sin_yaw = torch.cos(psi), torch.sin(psi)
+        vx_body = cos_yaw * vx + sin_yaw * vy
+        vy_body = -sin_yaw * vx + cos_yaw * vy
+        vx_corner = vx_body[:, None] - corner_y * yaw_rate[:, None]
+        vy_corner = vy_body[:, None] + corner_x * yaw_rate[:, None]
+        vx_wheel = cos_steer * vx_corner + sin_steer * vy_corner
+        vy_wheel = -sin_steer * vx_corner + cos_steer * vy_corner
+
+        slip_den = torch.sqrt(vx_wheel.square() + p.slip_speed**2)
+        sx = (vx_wheel - radius * omega) / slip_den
+        sy = vy_wheel / slip_den
+        b, c, d, e = self.p_tyre.unsqueeze(2).unbind(1)
+        load_scale = 1 - p.load_sensitivity * torch.tanh((fz - fz_static) / fz_static)
+        if p.lateral_tyre is None:
+            # The radial combined-slip force points against contact patch slip.
+            slip_eps = max(1e-6, torch.finfo(sx.dtype).eps)
+            slip_norm = torch.sqrt(sx.square() + sy.square() + slip_eps**2)
+            mu_per_slip = d * load_scale * self._pacejka(b * slip_norm, c, e) / slip_norm
+            mux, muy = -sx * mu_per_slip, -sy * mu_per_slip
+        else:
+            # Separate longitudinal/lateral curves, with combined-slip cosine weights.
+            by, cy, ey = p.lateral_tyre
+            b_xa, c_xa = p.longitudinal_coupling
+            b_yk, c_yk = p.lateral_coupling
+            slip_angle = -torch.atan(vy_wheel / torch.sqrt(vx_wheel.square() + p.lateral_slip_speed**2))
+            gx = torch.cos(c_xa * torch.atan(b_xa * slip_angle))
+            gy = torch.cos(c_yk * torch.atan(b_yk * sx))
+            mux = -d * load_scale * gx * self._pacejka(b * sx, c, e)
+            muy = d * load_scale * gy * self._pacejka(by * slip_angle, cy, ey)
+        fx_wheel, fy_wheel = fz * mux, fz * muy
+        fx = cos_steer * fx_wheel - sin_steer * fy_wheel
+        fy = sin_steer * fx_wheel + cos_steer * fy_wheel
+        if self.disturbance is not None:
+            fx = fx + self.disturbance[:, :4]
+            fy = fy + self.disturbance[:, 4:]
+
+        fx_total, fy_total = fx.sum(1), fy.sum(1)
+        drag = 0.5 * p.air_density * p.drag_area * vx_body * torch.sqrt(vx_body.square() + 1e-4)
+        ax, ay = (fx_total - drag) / mass, fy_total / mass
+        sprung_weight = sprung_mass * gravity
+        roll_moment = (corner_y * suspension_force).sum(1) + roll_height * (fy_total + sprung_weight * torch.sin(roll))
+        pitch_moment = -(corner_x * suspension_force).sum(1) + pitch_height * (-fx_total + sprung_weight * torch.sin(pitch))
+        yaw_moment = (corner_x * fy - corner_y * fx).sum(1)
+        body_dot = torch.stack((
+            vx, vy, yaw_rate, cos_yaw * ax - sin_yaw * ay, sin_yaw * ax + cos_yaw * ay,
+            yaw_moment / inertia_z, z_rate, roll_rate, pitch_rate, suspension_force.sum(1) / sprung_mass,
+            roll_moment / p.roll_inertia, pitch_moment / p.pitch_inertia,
+        ), dim=1)
+        zu_accel = (fz - fz_static - suspension_force) / unsprung_mass
+        rolling_torque = p.rolling_resistance * fz * radius * torch.tanh(omega / p.rolling_speed)
+        omega_dot = (torque - radius * fx_wheel - rolling_torque) / p.wheel_inertia
+        state_dot = torch.cat((body_dot, zu_rate, zu_accel, omega_dot), dim=1)
+        if not extended:
+            return state_dot
+
+        speed = torch.linalg.vector_norm(torch.stack((vx, vy), dim=1), dim=1)
+        beta = torch.atan2(vy_body, torch.where(speed == 0, 1.0, vx_body))
+        slip = torch.linalg.vector_norm(torch.stack((sx, sy), dim=2), dim=2)
+        alpha = torch.atan2(sy, torch.where(slip == 0, 1.0, sx))
+        mu = torch.linalg.vector_norm(torch.stack((mux, muy), dim=2), dim=2)
+        return torch.cat((
+            state_dot[:, :6], speed[:, None], beta[:, None], vx_wheel, vy_wheel,
+            sx, sy, slip, mu, alpha, mux, muy, fz, fx, fy,
+            state_dot[:, 6:], suspension_force,
+        ), dim=1)
+
+    @staticmethod
+    def _pacejka(b_slip, c, e):
+        return torch.sin(c * torch.atan(b_slip - e * (b_slip - torch.atan(b_slip))))
+
+    def _compute_planar_state(self, s):
         """
         s: [batch_size, 6] - (x, y, psi, vx, vy, psid)
         Returns: Extended state including velocities, forces, and accelerations
@@ -172,5 +371,11 @@ class IWDCarDynamics(nn.Module):
         return torch.cat([t.unsqueeze(1) if t.dim() == 1 else t for t in extended_states], 1)
     
     def forward(self, t, s):
-        es = self.compute_extended_state(s)
-        return es[:, :6]
+        """Return time derivatives for an ODE solver.
+
+        The 24-state order is (x, y, yaw, vx_world, vy_world, yaw_rate, z, roll,
+        pitch, z_rate, roll_rate, pitch_rate), followed by four unsprung heights,
+        four unsprung vertical speeds, and four wheel angular speeds [rad/s].
+        Body and wheel vertical coordinates are relative to static equilibrium.
+        """
+        return self._evaluate(s, extended=False)

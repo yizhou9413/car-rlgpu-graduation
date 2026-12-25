@@ -1,0 +1,389 @@
+from dataclasses import dataclass
+from typing import Optional, Dict, Tuple
+import time
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+@dataclass
+class VehicleParams:
+    # 质量与转动惯量（典型分布式驱动电动轿车）
+    ms: float = 1500.0          # 簧上质量 [kg]
+    mu_f: float = 45.0          # 单侧前簧下质量 [kg]
+    mu_r: float = 45.0          # 单侧后簧下质量 [kg]
+    Ix: float = 600.0           # 簧上侧倾惯量 [kg*m^2]
+    Iy: float = 2600.0          # 簧上俯仰惯量 [kg*m^2]
+    Iz: float = 2800.0          # 整车横摆惯量 [kg*m^2]
+    Iw: float = 1.4             # 单轮转动惯量 [kg*m^2]
+
+    # 几何尺寸
+    lf: float = 1.35            # 质心到前轴距离 [m]
+    lr: float = 1.45            # 质心到后轴距离 [m]
+    tf: float = 1.60            # 前轮距 [m]
+    tr: float = 1.60            # 后轮距 [m]
+    h_r: float = 0.45           # 簧上质心到侧倾中心高度差 [m]
+    h_p: float = 0.45           # 簧上质心到俯仰中心高度差 [m]
+    Re: float = 0.33            # 车轮有效滚动半径 [m]
+    steer_ratio: float = 16.0   # 转向传动比
+    max_wheel_steer: float = 0.60  # 单轮最大转角上限 [rad] (~34 deg)
+
+    # 悬架与轮胎垂向参数
+    ks_f: float = 28000.0       # 前悬架弹簧刚度 [N/m]
+    ks_r: float = 26000.0       # 后悬架弹簧刚度 [N/m]
+    cs_f: float = 2800.0        # 前悬架阻尼 [N*s/m]
+    cs_r: float = 2600.0        # 后悬架阻尼 [N*s/m]
+    k_arb_f: float = 18000.0    # 前防倾杆角刚度 [N*m/rad]
+    k_arb_r: float = 12000.0    # 后防倾杆角刚度 [N*m/rad]
+    kt_f: float = 220000.0      # 前轮胎垂向刚度 [N/m]
+    kt_r: float = 220000.0      # 后轮胎垂向刚度 [N/m]
+    ct_f: float = 150.0         # 前轮胎垂向阻尼 [N*s/m]
+    ct_r: float = 150.0         # 后轮胎垂向阻尼 [N*s/m]
+
+    # 联合滑移魔术公式（Pacejka）参数
+    Bx: float = 10.0
+    Cx: float = 1.65
+    Ex: float = 0.40
+    By: float = 8.5
+    Cy: float = 1.35
+    Ey: float = -0.20
+    B_xa: float = 12.0          # 侧偏对纵力的耦合衰减刚度
+    C_xa: float = 1.0           # 侧偏对纵力的耦合形状因子
+    B_yk: float = 10.0          # 滑移率对侧力的耦合衰减刚度
+    C_yk: float = 1.0           # 滑移率对侧力的耦合形状因子
+    load_sens: float = 0.15     # 轮胎载荷敏感度（实现垂向载荷与附着力的非线性耦合）
+    mu_default: float = 0.85    # 默认路面附着系数
+
+    # 空气阻力与滚阻
+    rho_air: float = 1.225
+    cd_area: float = 0.65       # Cd * A [m^2]
+    c_rr: float = 0.012         # 滚动阻力系数
+    g: float = 9.81
+
+    # 数值平滑与防奇异正则化参数（针对可微 RK4 稳定性）
+    eps_v_kappa: float = 4.0    # 滑移率分母平滑速度 [m/s]（抑制零速轮转刚性）
+    eps_v_alpha: float = 1.0    # 侧偏角分母平滑速度 [m/s]
+    eps_omega: float = 0.5      # 滚阻符号平滑角速度 [rad/s]
+    fz_softplus_beta: float = 0.02  # 轮胎离地非负平滑系数 [1/N]
+
+
+class Vehicle14DOF(nn.Module):
+    """
+    GPU 批量并行、固定步长 RK4、端到端可微的 14-DOF 三维耦合车辆动力学模型。
+    全程无原地修改（in-place）张量操作，兼容 autograd 与 torch.compile。
+    """
+
+    def __init__(self, params: Optional[VehicleParams] = None, dt: float = 0.01, substeps: int = 10):
+        super().__init__()
+        self.p = params if params is not None else VehicleParams()
+        self.dt = dt
+        self.substeps = substeps
+        self.dt_sub = dt / substeps
+
+        p = self.p
+        L = p.lf + p.lr
+        m_total = p.ms + 2.0 * p.mu_f + 2.0 * p.mu_r
+        self.L = L
+        self.m_total = m_total
+
+        # 静平衡时四轮簧上静态载荷与轮胎静态垂向载荷 [1, 4]
+        fs0_f = p.ms * p.g * p.lr / (2.0 * L)
+        fs0_r = p.ms * p.g * p.lf / (2.0 * L)
+        fz0 = [fs0_f + p.mu_f * p.g, fs0_f + p.mu_f * p.g,
+               fs0_r + p.mu_r * p.g, fs0_r + p.mu_r * p.g]
+
+        # 注册为 buffer，随 .to(device) 自动迁移至 GPU
+        self.register_buffer("wx", torch.tensor([[p.lf, p.lf, -p.lr, -p.lr]]))
+        self.register_buffer("wy", torch.tensor([[0.5 * p.tf, -0.5 * p.tf, 0.5 * p.tr, -0.5 * p.tr]]))
+        self.register_buffer("ks", torch.tensor([[p.ks_f, p.ks_f, p.ks_r, p.ks_r]]))
+        self.register_buffer("cs", torch.tensor([[p.cs_f, p.cs_f, p.cs_r, p.cs_r]]))
+        self.register_buffer("kt", torch.tensor([[p.kt_f, p.kt_f, p.kt_r, p.kt_r]]))
+        self.register_buffer("ct", torch.tensor([[p.ct_f, p.ct_f, p.ct_r, p.ct_r]]))
+        self.register_buffer("mu_mass", torch.tensor([[p.mu_f, p.mu_f, p.mu_r, p.mu_r]]))
+        self.register_buffer("Fz0", torch.tensor([fz0]))
+
+    def compute_wheel_steer(self, delta_sw: torch.Tensor) -> torch.Tensor:
+        """方向盘转角 -> 平滑饱和 + 阿克曼几何四轮转角 [B, 4]"""
+        p = self.p
+        delta_f_raw = delta_sw / p.steer_ratio
+        # 用 tanh 平滑限幅，防止极端探索动作触发 tan(pi/2) 奇异
+        delta_f = p.max_wheel_steer * torch.tanh(delta_f_raw / p.max_wheel_steer)
+        tan_df = torch.tan(delta_f)
+
+        delta_fl = torch.atan2(self.L * tan_df, self.L - 0.5 * p.tf * tan_df)
+        delta_fr = torch.atan2(self.L * tan_df, self.L + 0.5 * p.tf * tan_df)
+        zeros = torch.zeros_like(delta_fl)
+        return torch.stack([delta_fl, delta_fr, zeros, zeros], dim=-1)
+
+    def tire_forces_magic_formula(
+        self,
+        vx_w: torch.Tensor,
+        vy_w: torch.Tensor,
+        omega: torch.Tensor,
+        fz: torch.Tensor,
+        mu: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """平滑联合滑移魔术公式（带零速正则化与载荷敏感度）"""
+        p = self.p
+
+        # 1. 防零速奇异平滑正则化
+        den_kappa = torch.sqrt(vx_w * vx_w + p.eps_v_kappa * p.eps_v_kappa)
+        den_alpha = torch.sqrt(vx_w * vx_w + p.eps_v_alpha * p.eps_v_alpha)
+
+        kappa = (omega * p.Re - vx_w) / den_kappa
+        alpha = -torch.atan(vy_w / den_alpha)
+
+        # 2. 轮胎载荷敏感度（垂向载荷越大，等效摩擦系数微降，使垂向控制能实质优化总附着力）
+        dfz = (fz - self.Fz0) / self.Fz0
+        mu_eff = mu * (1.0 - p.load_sens * torch.tanh(dfz))
+
+        Dx = mu_eff * fz
+        Dy = mu_eff * fz
+
+        # 3. 纯纵滑 / 纯侧偏魔术公式
+        Bx_k = p.Bx * kappa
+        Fx0 = Dx * torch.sin(p.Cx * torch.atan(Bx_k - p.Ex * (Bx_k - torch.atan(Bx_k))))
+
+        By_a = p.By * alpha
+        Fy0 = Dy * torch.sin(p.Cy * torch.atan(By_a - p.Ey * (By_a - torch.atan(By_a))))
+
+        # 4. 联合滑移余弦加权（在 (kappa, alpha)=(0,0) 处 C^\infty 光滑，无 sqrt(0) 梯度奇异）
+        G_xa = torch.cos(p.C_xa * torch.atan(p.B_xa * alpha))
+        G_yk = torch.cos(p.C_yk * torch.atan(p.B_yk * kappa))
+
+        Fx_w = G_xa * Fx0
+        Fy_w = G_yk * Fy0
+        return Fx_w, Fy_w, kappa, alpha
+
+    def compute_derivatives(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+        road_z: torch.Tensor,
+        road_z_dot: torch.Tensor,
+        mu: torch.Tensor,
+        return_aux: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
+        """计算连续时间状态导数 dx/dt = f(x, u)"""
+        p = self.p
+
+        # 解包 24 维状态（切片均为 view，无拷贝）
+        psi = state[:, 2]
+        vx = state[:, 3]
+        vy = state[:, 4]
+        r = state[:, 5]
+
+        zs = state[:, 6]
+        phi = state[:, 7]
+        theta = state[:, 8]
+        zs_dot = state[:, 9]
+        p_rate = state[:, 10]
+        q_rate = state[:, 11]
+
+        zu = state[:, 12:16]
+        zu_dot = state[:, 16:20]
+        omega = state[:, 20:24]
+
+        # 解包 9 维动作
+        delta_sw = action[:, 0]
+        torque = action[:, 1:5]
+        f_act = action[:, 5:9]
+
+        # 1. 悬架垂向运动学与主动悬架力叠加
+        z_s_corner = zs.unsqueeze(-1) + self.wy * phi.unsqueeze(-1) - self.wx * theta.unsqueeze(-1)
+        z_s_dot_corner = zs_dot.unsqueeze(-1) + self.wy * p_rate.unsqueeze(-1) - self.wx * q_rate.unsqueeze(-1)
+
+        dz_s = zu - z_s_corner
+        dz_s_dot = zu_dot - z_s_dot_corner
+
+        # 前后防倾杆（ARB）力
+        f_arb_f = (p.k_arb_f / (p.tf * p.tf)) * (dz_s[:, 0] - dz_s[:, 1])
+        f_arb_r = (p.k_arb_r / (p.tr * p.tr)) * (dz_s[:, 2] - dz_s[:, 3])
+        f_arb = torch.stack([f_arb_f, -f_arb_f, f_arb_r, -f_arb_r], dim=-1)
+
+        # 悬架总动态力（作用于簧上向上为正，作用于簧下向下为正）
+        f_susp = self.ks * dz_s + self.cs * dz_s_dot + f_arb + f_act
+
+        # 2. 四轮垂向载荷（softplus 平滑处理离地约束 Fz >= 0）
+        fz_raw = self.Fz0 + self.kt * (road_z - zu) + self.ct * (road_z_dot - zu_dot)
+        fz = F.softplus(fz_raw, beta=p.fz_softplus_beta)
+
+        # 3. 车轮速度投影与联合滑移轮胎力
+        delta = self.compute_wheel_steer(delta_sw)
+        cos_d = torch.cos(delta)
+        sin_d = torch.sin(delta)
+
+        vx_b = vx.unsqueeze(-1) - self.wy * r.unsqueeze(-1)
+        vy_b = vy.unsqueeze(-1) + self.wx * r.unsqueeze(-1)
+
+        vx_w = vx_b * cos_d + vy_b * sin_d
+        vy_w = -vx_b * sin_d + vy_b * cos_d
+
+        Fx_w, Fy_w, kappa, alpha = self.tire_forces_magic_formula(vx_w, vy_w, omega, fz, mu)
+
+        # 轮胎力转回车身坐标系
+        Fx_b = Fx_w * cos_d - Fy_w * sin_d
+        Fy_b = Fx_w * sin_d + Fy_w * cos_d
+
+        sum_Fx = Fx_b.sum(dim=-1)
+        sum_Fy = Fy_b.sum(dim=-1)
+        sum_Fsusp = f_susp.sum(dim=-1)
+
+        # 平滑空气阻力（替代 vx * |vx|）
+        f_aero = 0.5 * p.rho_air * p.cd_area * vx * torch.sqrt(vx * vx + 1e-4)
+
+        # 4. 纵-横-垂耦合力矩方程
+        # 侧倾力矩：悬架垂向力矩 + 横向力侧倾力矩 + 重力失稳项
+        Mx = (self.wy * f_susp).sum(dim=-1) + p.h_r * sum_Fy + p.ms * p.g * p.h_r * torch.sin(phi)
+        # 俯仰力矩：悬架垂向力矩 - 纵向力俯仰力矩 + 重力失稳项
+        My = (-self.wx * f_susp).sum(dim=-1) - p.h_p * sum_Fx + p.ms * p.g * p.h_p * torch.sin(theta)
+        # 横摆力矩（含四轮独立扭矩产生的直接横摆力矩 DYC）
+        Mz = (self.wx * Fy_b - self.wy * Fx_b).sum(dim=-1)
+
+        # 5. 14-DOF 状态微分方程
+        cos_psi = torch.cos(psi)
+        sin_psi = torch.sin(psi)
+
+        X_dot = vx * cos_psi - vy * sin_psi
+        Y_dot = vx * sin_psi + vy * cos_psi
+        psi_dot = r
+
+        vx_dot = (sum_Fx - f_aero) / self.m_total + vy * r
+        vy_dot = sum_Fy / self.m_total - vx * r
+        r_dot = Mz / p.Iz
+
+        zs_ddot = sum_Fsusp / p.ms
+        p_dot = Mx / p.Ix
+        q_dot = My / p.Iy
+
+        zu_ddot = ((fz - self.Fz0) - f_susp) / self.mu_mass
+
+        # 平滑滚动阻力矩（用 tanh 替代 sign(omega)）
+        Mr = p.c_rr * fz * p.Re * torch.tanh(omega / p.eps_omega)
+        omega_dot = (torque - p.Re * Fx_w - Mr) / p.Iw
+
+        body_dot = torch.stack([
+            X_dot, Y_dot, psi_dot, vx_dot, vy_dot, r_dot,
+            zs_dot, p_rate, q_rate, zs_ddot, p_dot, q_dot,
+        ], dim=-1)
+        d_state = torch.cat([body_dot, zu_dot, zu_ddot, omega_dot], dim=-1)
+
+        aux = None
+        if return_aux:
+            aux = {
+                "fz": fz,
+                "f_susp": f_susp,
+                "Fx_w": Fx_w,
+                "Fy_w": Fy_w,
+                "kappa": kappa,
+                "alpha": alpha,
+                "ax": vx_dot - vy * r,
+                "ay": vy_dot + vx * r,
+            }
+        return d_state, aux
+
+    def rk4_substep(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+        road_z: torch.Tensor,
+        road_z_dot: torch.Tensor,
+        mu: torch.Tensor,
+        h: float,
+    ) -> torch.Tensor:
+        """单次固定步长经典四阶龙格-库塔（RK4）积分"""
+        k1, _ = self.compute_derivatives(state, action, road_z, road_z_dot, mu)
+        k2, _ = self.compute_derivatives(state + 0.5 * h * k1, action, road_z, road_z_dot, mu)
+        k3, _ = self.compute_derivatives(state + 0.5 * h * k2, action, road_z, road_z_dot, mu)
+        k4, _ = self.compute_derivatives(state + h * k3, action, road_z, road_z_dot, mu)
+        return state + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+    def forward(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+        road_z: Optional[torch.Tensor] = None,
+        road_z_dot: Optional[torch.Tensor] = None,
+        mu: Optional[torch.Tensor] = None,
+        return_aux: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
+        """
+        推进一个控制周期 dt（内部执行 self.substeps 次固定步长 RK4）。
+        支持任意 batch size B，可直接对 action 或 state 执行反向传播。
+        """
+        B = state.shape[0]
+        device, dtype = state.device, state.dtype
+
+        if road_z is None:
+            road_z = torch.zeros((B, 4), device=device, dtype=dtype)
+        if road_z_dot is None:
+            road_z_dot = torch.zeros((B, 4), device=device, dtype=dtype)
+        if mu is None:
+            mu = torch.full((B, 4), self.p.mu_default, device=device, dtype=dtype)
+
+        next_state = state
+        for _ in range(self.substeps):
+            next_state = self.rk4_substep(next_state, action, road_z, road_z_dot, mu, self.dt_sub)
+
+        aux = None
+        if return_aux:
+            _, aux = self.compute_derivatives(next_state, action, road_z, road_z_dot, mu, return_aux=True)
+        return next_state, aux
+
+
+# ======================== 吞吐与可微性自检脚本 ========================
+if __name__ == "__main__":
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = Vehicle14DOF(dt=0.01, substeps=10).to(device)
+    # PyTorch 2.x 推荐开启编译融合小算子：
+    # model = torch.compile(model)
+
+    # 1. 零速起步 + 转向 + 主动悬架的 20 步可微反向传播测试
+    B_grad = 16
+    state0 = torch.zeros((B_grad, 24), device=device)  # 从完全静止 (vx=0, omega=0) 起步
+    actions = torch.zeros((20, B_grad, 9), device=device, requires_grad=True)
+    with torch.no_grad():
+        actions[:, :, 0] = 0.8        # 方向盘转角 [rad]
+        actions[:, :, 1:5] = 250.0    # 四轮驱动扭矩 [N*m]
+        actions[:, :, 5:9] = 400.0    # 主动悬架力 [N]
+
+    s = state0
+    for t in range(20):
+        s, _ = model(s, actions[t])
+
+    # 构造混合目标：横向位移 + 侧倾抑制 + 垂向稳定性
+    loss = (s[:, 1] - 1.0).pow(2).mean() + 10.0 * s[:, 7].pow(2).mean() + 5.0 * s[:, 6].pow(2).mean()
+    loss.backward()
+
+    grad_norm_steer = actions.grad[:, :, 0].norm().item()
+    grad_norm_torque = actions.grad[:, :, 1:5].norm().item()
+    grad_norm_susp = actions.grad[:, :, 5:9].norm().item()
+    has_nan = torch.isnan(actions.grad).any().item()
+    print(f"[零速起步 20步 BPTT] has_nan={has_nan} | "
+          f"||dL/d_steer||={grad_norm_steer:.4e}, "
+          f"||dL/d_torque||={grad_norm_torque:.4e}, "
+          f"||dL/d_f_act||={grad_norm_susp:.4e}")
+
+    # 2. 批量 GPU 采样吞吐测试（无梯度模式，对应 PPO / SAC 采样）
+    B_sim = 4096
+    state_sim = torch.zeros((B_sim, 24), device=device)
+    state_sim[:, 3] = 20.0                        # 初始车速 20 m/s
+    state_sim[:, 20:24] = 20.0 / model.p.Re       # 匹配轮速
+    act_sim = torch.zeros((B_sim, 9), device=device)
+    act_sim[:, 0] = 0.5
+    act_sim[:, 1:5] = 150.0
+
+    with torch.no_grad():
+        for _ in range(5):  # warmup
+            state_sim, _ = model(state_sim, act_sim)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        n_steps = 100
+        for _ in range(n_steps):
+            state_sim, _ = model(state_sim, act_sim)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+    print(f"[吞吐基准] device={device}, B={B_sim}, {n_steps} steps in {elapsed:.3f}s "
+          f"-> {(B_sim * n_steps) / elapsed:,.0f} env-steps/s")

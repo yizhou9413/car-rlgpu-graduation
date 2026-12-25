@@ -40,3 +40,205 @@ xcar:
     D: 0.35
     E: 1.
     Iw: 0.0024
+  chassis:
+    wheel_inertia: 0.0024
+  # Initial limits for the scale model. The chassis uses ChassisParams defaults.
+  actuators: {max_steer: 0.46, max_torque: 0.25, max_f_act: 8.0}
+
+# Full-size presets from canshu. m is sprung mass plus all four unsprung masses.
+# The steering command is an axle-center angle, so the steering-wheel limits
+# from canshu have been divided by their steering ratios.
+compact_ev:
+  parameters:
+    lF: 1.22
+    lR: 1.43
+    m: 1360.0
+    h: 0.44
+    g: 9.81
+    Iz: 2050.0
+    T: 1.52
+    rF: 0.315
+    rR: 0.315
+    B: 9.5
+    C: 1.60
+    D: 0.82
+    E: 0.45
+  chassis:
+    front_track: 1.52
+    rear_track: 1.52
+    roll_height: 0.44
+    pitch_height: 0.44
+    wheel_inertia: 1.15
+    roll_inertia: 440.0
+    pitch_inertia: 1850.0
+    unsprung_mass: [36.0, 34.0]
+    spring_rate: [23000.0, 21000.0]
+    damper_rate: [2200.0, 2000.0]
+    tyre_vertical_rate: [195000.0, 195000.0]
+    tyre_vertical_damping: [130.0, 130.0]
+    anti_roll_rate: [13000.0, 9000.0]
+    slip_speed: 4.0
+    lateral_slip_speed: 1.0
+    lateral_tyre: [8.0, 1.30, -0.25]
+    longitudinal_coupling: [11.5, 1.0]
+    lateral_coupling: [9.5, 1.0]
+    load_sensitivity: 0.14
+    drag_area: 0.62
+    rolling_resistance: 0.011
+  actuators: {max_steer: 0.4333333333, max_torque: 600.0, max_f_act: 2500.0}
+
+sport_sedan_ev:
+  parameters:
+    lF: 1.44
+    lR: 1.46
+    m: 1934.0
+    h: 0.41
+    g: 9.81
+    Iz: 3350.0
+    T: 1.62
+    rF: 0.335
+    rR: 0.335
+    B: 10.8
+    C: 1.65
+    D: 0.92
+    E: 0.35
+  chassis:
+    front_track: 1.62
+    rear_track: 1.64
+    roll_height: 0.41
+    pitch_height: 0.41
+    wheel_inertia: 1.50
+    roll_inertia: 680.0
+    pitch_inertia: 3100.0
+    unsprung_mass: [45.0, 47.0]
+    spring_rate: [34000.0, 35000.0]
+    damper_rate: [3400.0, 3500.0]
+    tyre_vertical_rate: [240000.0, 245000.0]
+    tyre_vertical_damping: [160.0, 160.0]
+    anti_roll_rate: [22000.0, 17000.0]
+    slip_speed: 4.5
+    lateral_slip_speed: 1.0
+    lateral_tyre: [9.2, 1.35, -0.15]
+    longitudinal_coupling: [12.5, 1.0]
+    lateral_coupling: [10.5, 1.0]
+    load_sensitivity: 0.16
+    drag_area: 0.54
+    rolling_resistance: 0.012
+  actuators: {max_steer: 0.4285714286, max_torque: 1000.0, max_f_act: 4000.0}
+
+track_supercar_ev:
+  parameters:
+    lF: 1.48
+    lR: 1.32
+    m: 1996.0
+    h: 0.33
+    g: 9.81
+    Iz: 3450.0
+    T: 1.72
+    rF: 0.350
+    rR: 0.350
+    B: 12.2
+    C: 1.68
+    D: 1.08
+    E: 0.25
+  chassis:
+    front_track: 1.72
+    rear_track: 1.76
+    roll_height: 0.33
+    pitch_height: 0.33
+    wheel_inertia: 1.85
+    roll_inertia: 620.0
+    pitch_inertia: 3200.0
+    unsprung_mass: [42.0, 46.0]
+    spring_rate: [62000.0, 68000.0]
+    damper_rate: [5400.0, 5800.0]
+    tyre_vertical_rate: [310000.0, 320000.0]
+    tyre_vertical_damping: [200.0, 200.0]
+    anti_roll_rate: [36000.0, 30000.0]
+    slip_speed: 6.0
+    lateral_slip_speed: 1.2
+    lateral_tyre: [10.8, 1.40, -0.10]
+    longitudinal_coupling: [13.5, 1.0]
+    lateral_coupling: [11.5, 1.0]
+    load_sensitivity: 0.20
+    drag_area: 0.68
+    rolling_resistance: 0.014
+  actuators: {max_steer: 0.4, max_torque: 1600.0, max_f_act: 6000.0}
+
+luxury_suv_ev:
+  parameters:
+    lF: 1.48
+    lR: 1.54
+    m: 2660.0
+    h: 0.66
+    g: 9.81
+    Iz: 5200.0
+    T: 1.70
+    rF: 0.385
+    rR: 0.385
+    B: 9.6
+    C: 1.62
+    D: 0.85
+    E: 0.42
+  chassis:
+    front_track: 1.70
+    rear_track: 1.72
+    roll_height: 0.66
+    pitch_height: 0.66
+    wheel_inertia: 2.45
+    roll_inertia: 1280.0
+    pitch_inertia: 4900.0
+    unsprung_mass: [58.0, 62.0]
+    spring_rate: [38000.0, 40000.0]
+    damper_rate: [4100.0, 4300.0]
+    tyre_vertical_rate: [260000.0, 265000.0]
+    tyre_vertical_damping: [180.0, 180.0]
+    anti_roll_rate: [26000.0, 21000.0]
+    slip_speed: 5.5
+    lateral_slip_speed: 1.0
+    lateral_tyre: [8.2, 1.32, -0.22]
+    longitudinal_coupling: [11.5, 1.0]
+    lateral_coupling: [9.8, 1.0]
+    load_sensitivity: 0.16
+    drag_area: 0.92
+    rolling_resistance: 0.013
+  actuators: {max_steer: 0.4121212121, max_torque: 1200.0, max_f_act: 5500.0}
+
+loaded_van_ev:
+  parameters:
+    lF: 1.82
+    lR: 1.38
+    m: 3106.0
+    h: 0.78
+    g: 9.81
+    Iz: 7100.0
+    T: 1.72
+    rF: 0.375
+    rR: 0.375
+    B: 8.8
+    C: 1.58
+    D: 0.78
+    E: 0.48
+  chassis:
+    front_track: 1.72
+    rear_track: 1.74
+    roll_height: 0.78
+    pitch_height: 0.78
+    wheel_inertia: 2.60
+    roll_inertia: 1650.0
+    pitch_inertia: 6800.0
+    unsprung_mass: [60.0, 68.0]
+    spring_rate: [42000.0, 56000.0]
+    damper_rate: [4500.0, 5600.0]
+    tyre_vertical_rate: [290000.0, 320000.0]
+    tyre_vertical_damping: [200.0, 200.0]
+    anti_roll_rate: [24000.0, 22000.0]
+    slip_speed: 5.5
+    lateral_slip_speed: 1.0
+    lateral_tyre: [7.4, 1.28, -0.28]
+    longitudinal_coupling: [11.0, 1.0]
+    lateral_coupling: [9.0, 1.0]
+    load_sensitivity: 0.18
+    drag_area: 1.35
+    rolling_resistance: 0.015
+  actuators: {max_steer: 0.4166666667, max_torque: 1400.0, max_f_act: 6500.0}

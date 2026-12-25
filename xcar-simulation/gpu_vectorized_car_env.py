@@ -1,28 +1,47 @@
-import numpy as np
-import os
-import torch
-import torch.nn as nn
-from torchdiffeq import odeint_adjoint as odeint
-import yaml
-import gym
-import time
-import random
 import csv
+import os
+import random
+import time
+from numbers import Integral
 from pathlib import Path
-from IWDCarDynamics import IWDCarDynamics
+
+import numpy as np
+import torch
+import yaml
+
+try:
+    from gymnasium.spaces import Box
+except ImportError:
+    from gym.spaces import Box
+
+from IWDCarDynamics import ChassisParams, IWDCarDynamics
+
 
 class GPUVectorizedCarEnv:
-    def __init__(self,
+    """Batched car simulation with planar and 14-DOF dynamics.
+
+    The 14-DOF action is axle steer in radians, four signed wheel torques in
+    N m, and four signed suspension forces in N, ordered FR, FL, RR, RL.
+    """
+
+    def __init__(
+        self,
         preset_name,
         n,
         dt=0.01,
-        solver="euler",
+        solver=None,
         device="cuda:0",
         drivetrain="iwd",
         disturbance_param=None,
-        randomize_param={},
+        randomize_param=None,
         random_seed=None,
         initial_state=None,
+        *,
+        vehicle_model="planar",
+        rk4_substeps=2,
+        road_z=None,
+        road_z_dot=None,
+        dtype=torch.float32,
         **kwargs,
     ):
         if random_seed is not None:
@@ -30,65 +49,181 @@ class GPUVectorizedCarEnv:
             torch.cuda.manual_seed_all(random_seed)
             np.random.seed(random_seed)
             random.seed(random_seed)
-        self.num_states = 6
-        self.observation_space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(6,))
-        self.state_space = self.observation_space
-        self.drivetrain = drivetrain
-        if drivetrain == "4wd":
-            self.num_actions = 2
-            self.action_space = gym.spaces.Box(low=np.array([-0.45, 0.]), high=np.array([0.45, 7.]), shape=(2,))
-            self.cast_action = lambda u: torch.cat(list(map(lambda v: torch.unsqueeze(v, 1), [u[:, 0], u[:, 1], u[:, 1], u[:, 1], u[:, 1]])), 1)
-        elif drivetrain == "2iwd":
-            self.num_actions = 3
-            self.action_space = gym.spaces.Box(low=np.array([-0.45, 0., 0.]), high=np.array([0.45, 7., 7.]), shape=(3,))
-            self.cast_action = lambda u: torch.cat(list(map(lambda v: torch.unsqueeze(v, 1), [u[:, 0], u[:, 1], u[:, 1], u[:, 2], u[:, 2]])), 1)
-        elif drivetrain == "iwd":
-            self.num_actions = 5
-            self.action_space = gym.spaces.Box(low=np.array([-0.45, 0., 0., 0., 0.]), high=np.array([0.45, 7., 7., 7., 7.]), shape=(5,))
-            self.cast_action = lambda u: u
+        if vehicle_model not in ("planar", "14dof"):
+            raise ValueError("vehicle_model must be 'planar' or '14dof'")
+        if not isinstance(n, Integral) or isinstance(n, bool) or n < 1:
+            raise ValueError("n must be a positive integer")
+        dt = float(dt)
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be positive and finite")
+        if not isinstance(rk4_substeps, int) or rk4_substeps < 1:
+            raise ValueError("rk4_substeps must be a positive integer")
+        if not torch.empty((), dtype=dtype).is_floating_point():
+            raise ValueError("dtype must be floating point")
 
         self.preset_name = preset_name
         self.n = n
         self.dt = dt
-        self.solver = solver
         self.device = torch.device(device)
-        file_path = os.path.dirname(__file__)
-        with open(os.path.join(file_path, "presets.yaml")) as f:
+        self.dtype = dtype
+        self.vehicle_model = vehicle_model
+        self.is_14dof = vehicle_model == "14dof"
+        self.dynamics_state_dim = 24 if self.is_14dof else 6
+        self.solver = solver if solver is not None else ("rk4" if self.is_14dof else "euler")
+        self.rk4_substeps = rk4_substeps
+        self.num_states = self.dynamics_state_dim
+        space_dtype = np.float64 if dtype == torch.float64 else np.float32
+        self.box_class = Box
+        if not self.is_14dof:
+            try:
+                from gym.spaces import Box as GymBox
+            except ImportError:
+                pass
+            else:
+                self.box_class = GymBox
+        self.observation_space = self.box_class(
+            low=-np.inf, high=np.inf, shape=(self.num_states,), dtype=space_dtype,
+        )
+        self.state_space = self.observation_space
+        self.drivetrain = drivetrain
+
+        with Path(__file__).with_name("presets.yaml").open() as f:
             presets = yaml.safe_load(f)
-            params = presets[preset_name]["parameters"]
-        self.p_body = torch.zeros((n, 8), device=self.device)
-        self.p_body[:, 0] = params["lF"]
-        self.p_body[:, 1] = params["lR"]
-        self.p_body[:, 2] = params["m"]
-        self.p_body[:, 3] = params["h"]
-        self.p_body[:, 4] = params["g"]
-        self.p_body[:, 5] = params["Iz"]
-        self.p_body[:, 6] = params["T"]
-        self.p_tyre = torch.zeros((n, 4), device=self.device)
-        self.p_tyre[:, 0] = params["B"]
-        self.p_tyre[:, 1] = params["C"]
-        self.p_tyre[:, 2] = params["D"]
-        self.p_tyre[:, 3] = params["E"]
-        self.randomize_param = randomize_param
-        self.initial_state = initial_state
-        self.s = self.initial_state if initial_state is not None else torch.zeros((n, 6), device=self.device)
+        if preset_name not in presets:
+            raise ValueError(f"Unknown vehicle preset {preset_name!r}")
+        preset = presets[preset_name]
+        params = preset["parameters"]
+        body = [params[key] for key in ("lF", "lR", "m", "h", "g", "Iz", "T")]
+        self.p_body = self._tensor([*body, params.get("rF", 0.0)]).expand(n, -1).clone()
+        self.p_tyre = self._tensor([params[key] for key in ("B", "C", "D", "E")]).expand(n, -1).clone()
+
+        if self.is_14dof:
+            if "actuators" not in preset:
+                raise ValueError(f"Preset {preset_name!r} has no 14-DOF actuator limits")
+            from rollout_recording import RolloutRecorder
+
+            self.chassis = ChassisParams(**preset.get("chassis", {}))
+            limits = preset["actuators"]
+            scale = np.array(
+                [limits["max_steer"], *([limits["max_torque"]] * 4), *([limits["max_f_act"]] * 4)],
+                dtype=space_dtype,
+            )
+            if not np.all(np.isfinite(scale) & (scale > 0)):
+                raise ValueError(f"Preset {preset_name!r} actuator limits must be positive and finite")
+            self.num_actions = 9
+            self.action_scale = self._tensor(scale)
+            self.action_space = self.box_class(low=-scale, high=scale, dtype=space_dtype)
+            self.road_z = self._road_tensor(road_z, "road_z")
+            self.road_z_dot = self._road_tensor(road_z_dot, "road_z_dot")
+            self.rollout_recorder = RolloutRecorder(preset_name, dt)
+        elif drivetrain == "4wd":
+            self.num_actions = 2
+            self.action_space = self.box_class(
+                low=np.array([-0.45, 0.], dtype=space_dtype),
+                high=np.array([0.45, 7.], dtype=space_dtype),
+                dtype=space_dtype,
+            )
+        elif drivetrain == "2iwd":
+            self.num_actions = 3
+            self.action_space = self.box_class(
+                low=np.array([-0.45, 0., 0.], dtype=space_dtype),
+                high=np.array([0.45, 7., 7.], dtype=space_dtype),
+                dtype=space_dtype,
+            )
+        elif drivetrain == "iwd":
+            self.num_actions = 5
+            self.action_space = self.box_class(
+                low=np.array([-0.45, 0., 0., 0., 0.], dtype=space_dtype),
+                high=np.array([0.45, 7., 7., 7., 7.], dtype=space_dtype),
+                dtype=space_dtype,
+            )
+        else:
+            raise ValueError(f"Unknown planar drivetrain {drivetrain!r}")
+
+        self.randomize_param = randomize_param or {}
+        self.initial_state = self._tensor(initial_state).clone() if initial_state is not None else None
+        planar_state = self.initial_state if self.initial_state is not None else self.p_body.new_zeros((n, 6))
+        self.s = self.make_initial_state(planar_state)
         self.current_obs = None
         self.dynamics = None
         self.disturbance_param = disturbance_param
-        if disturbance_param is not None:
-            self.disturbance = torch.zeros((self.n, 8), device=self.device)
+        self.disturbance = self.p_body.new_zeros((n, 8)) if disturbance_param is not None else None
         self.step_count = torch.zeros(self.n, dtype=torch.int64, device=self.device)
         self.total_step_count = 0
         self.saved_data = []
         self.train = kwargs.get("train", False)
 
+    def _tensor(self, value):
+        return torch.as_tensor(value, device=self.device, dtype=self.dtype)
+
+    def _road_tensor(self, value, name):
+        if value is None:
+            return None
+        road = self._tensor(value)
+        if road.shape == (4,):
+            return road.expand(self.n, -1)
+        if road.shape != (self.n, 4):
+            raise ValueError(f"{name} must have shape ({self.n}, 4) or (4,)")
+        return road
+
+    def cast_action(self, u):
+        if self.is_14dof or self.drivetrain == "iwd":
+            return u
+        if self.drivetrain == "4wd":
+            return u[:, [0, 1, 1, 1, 1]]
+        return u[:, [0, 1, 1, 2, 2]]
+
+    def make_initial_state(self, planar_state, env_mask=None):
+        """Lift planar states from a flat-road equilibrium, with rolling wheels.
+
+        With a mask, input rows can be supplied for either the whole batch or
+        just the selected environments. A single state can be broadcast.
+        """
+        p_body = self.p_body
+        if env_mask is not None:
+            env_mask = torch.as_tensor(env_mask, device=self.device, dtype=torch.bool)
+            if env_mask.shape != (self.n,):
+                raise ValueError(f"env_mask must have shape ({self.n},)")
+            p_body = p_body[env_mask]
+        state = self._tensor(planar_state)
+        if state.ndim == 1:
+            state = state.unsqueeze(0)
+        if state.ndim != 2 or state.shape[1] not in (6, self.dynamics_state_dim):
+            expected = "6 or 24" if self.is_14dof else "6"
+            raise ValueError(f"State must have {expected} columns")
+        if env_mask is not None and state.shape[0] == self.n:
+            state = state[env_mask]
+        if state.shape[0] == 1:
+            state = state.expand(p_body.shape[0], -1)
+        if state.shape[0] != p_body.shape[0]:
+            raise ValueError(f"Expected {p_body.shape[0]} state rows, got {state.shape[0]}")
+        if state.shape[1] == self.dynamics_state_dim:
+            return state.clone()
+
+        track, radius = p_body[:, 6], p_body[:, 7]
+        front_track = track if self.chassis.front_track is None else torch.full_like(track, self.chassis.front_track)
+        rear_track = track if self.chassis.rear_track is None else torch.full_like(track, self.chassis.rear_track)
+        corner_y = torch.stack((-front_track, front_track, -rear_track, rear_track), dim=1) / 2
+        yaw, vx_world, vy_world, yaw_rate = state[:, 2:6].unbind(1)
+        vx_body = torch.cos(yaw) * vx_world + torch.sin(yaw) * vy_world
+        vx_corner = vx_body[:, None] - corner_y * yaw_rate[:, None]
+        radius = torch.where(radius == 0, self.chassis.wheel_radius, radius)
+        omega = vx_corner / radius[:, None]
+        vertical_state = state.new_zeros((state.shape[0], 14))
+        return torch.cat((state, vertical_state, omega), dim=1)
+
+    def reset_state(self):
+        """Build the state after parameter randomization on a full reset."""
+        state = self.initial_state if self.initial_state is not None else self.p_body.new_zeros((self.n, 6))
+        return self.make_initial_state(state)
+
     def randomize_item_(self, env_mask, override, key, target):
-        num = int(torch.sum(env_mask).item())
         if key in override:
-            target[env_mask] = override[key]
+            target[env_mask] = self._tensor(override[key])
         elif key in self.randomize_param:
             lo, hi = self.randomize_param[key]
-            target[env_mask] = lo + (hi - lo) * torch.rand(num, device=self.device)
+            num = int(torch.sum(env_mask).item())
+            target[env_mask] = lo + (hi - lo) * torch.rand(num, device=self.device, dtype=self.dtype)
 
     def randomize_items_(self, env_mask, override):
         rand_item_ = lambda key, target: self.randomize_item_(env_mask, override, key, target)
@@ -96,19 +231,19 @@ class GPUVectorizedCarEnv:
         rand_item_("C", self.p_tyre[:, 1])
         rand_item_("D", self.p_tyre[:, 2])
 
-    def randomize(self, env_mask=None, override={}):
+    def randomize(self, env_mask=None, override=None):
         if env_mask is None:
             env_mask = torch.ones(self.n, dtype=torch.bool, device=self.device)
-        self.randomize_items_(env_mask, override)
+        self.randomize_items_(env_mask, override or {})
 
     def obs(self):
         return self.s
 
     def reward(self):
-        return torch.zeros(self.n, device=self.device)
+        return self.p_body.new_zeros(self.n)
 
     def done(self):
-        return torch.zeros(self.n, device=self.device)
+        return self.p_body.new_zeros(self.n)
 
     def info(self):
         return {}
@@ -116,34 +251,71 @@ class GPUVectorizedCarEnv:
     def get_number_of_agents(self):
         return self.n
 
-    def disturbed_dynamics(self):
-        a, w = self.disturbance_param
-        self.disturbance = a * self.disturbance + w * torch.randn((self.n, 8), device=self.device)
+    def make_dynamics(self, *, road_z=None, road_z_dot=None):
+        """Build the dynamics for the current action without updating noise."""
+        if self.is_14dof:
+            road_z = self.road_z if road_z is None else self._road_tensor(road_z, "road_z")
+            road_z_dot = self.road_z_dot if road_z_dot is None else self._road_tensor(road_z_dot, "road_z_dot")
+            return IWDCarDynamics(
+                self.u, self.p_body, self.p_tyre, disturbance=self.disturbance,
+                drivetrain=self.drivetrain, chassis=self.chassis, road_z=road_z, road_z_dot=road_z_dot,
+            )
         return IWDCarDynamics(self.cast_action(self.u), self.p_body, self.p_tyre, disturbance=self.disturbance)
+
+    def disturbed_dynamics(self, **kwargs):
+        a, w = self.disturbance_param
+        self.disturbance = a * self.disturbance + w * torch.randn_like(self.disturbance)
+        return self.make_dynamics(**kwargs)
 
     def reset(self):
         self.randomize()
-        self.s = self.initial_state if self.initial_state is not None else torch.zeros((self.n, 6), device=self.device)
-        self.u = torch.zeros((self.n, self.num_actions), device=self.device)
-        self.dynamics = IWDCarDynamics(self.cast_action(self.u), self.p_body, self.p_tyre)
+        self.s = self.reset_state()
+        self.u = self.s.new_zeros((self.n, self.num_actions))
+        if self.disturbance is not None:
+            self.disturbance = torch.zeros_like(self.disturbance)
+        self.dynamics = self.make_dynamics()
         self.es = self.dynamics.compute_extended_state(self.s)
         self.step_count = torch.zeros(self.n, dtype=torch.int64, device=self.device)
         self.total_step_count = 0
         self.saved_data = []
+        if self.is_14dof:
+            self.rollout_recorder.clear()
         obs = self.obs()
         self.current_obs = obs
         return obs
 
-    def step(self, u, override_s=None):
-        self.u = u
+    def _integrate(self):
+        s = self.s
+        t = s.new_zeros(())
+        if self.solver == "euler":
+            return s + self.dt * self.dynamics(t, s)
+        if self.is_14dof and self.solver == "rk4":
+            h = self.dt / self.rk4_substeps
+            for _ in range(self.rk4_substeps):
+                k1 = self.dynamics(t, s)
+                k2 = self.dynamics(t + h / 2, s + (h / 2) * k1)
+                k3 = self.dynamics(t + h / 2, s + (h / 2) * k2)
+                k4 = self.dynamics(t + h, s + h * k3)
+                s = s + (h / 6) * (k1 + 2 * k2 + 2 * k3 + k4)
+                t = t + h
+            return s
+        from torchdiffeq import odeint_adjoint
 
-        self.dynamics = IWDCarDynamics(self.cast_action(u), self.p_body, self.p_tyre) if self.disturbance_param is None else self.disturbed_dynamics()
-        
-        if override_s is None:
-            self.s = odeint(self.dynamics, self.s, torch.tensor([0., self.dt], device=self.device), method=self.solver)[1, :, :]
-        else:
-            self.s[:] = torch.tensor(override_s).unsqueeze(0)
-        
+        return odeint_adjoint(self.dynamics, s, s.new_tensor([0.0, self.dt]), method=self.solver)[1]
+
+    def step(self, u, override_s=None, *, road_z=None, road_z_dot=None):
+        u = self._tensor(u)
+        if self.is_14dof:
+            if u.shape != (self.n, self.num_actions):
+                raise ValueError(f"Physical actions must have shape ({self.n}, {self.num_actions})")
+            if not torch.isfinite(u).all():
+                raise ValueError("Physical actions must be finite")
+            u = u.clamp(-self.action_scale, self.action_scale)
+        state = None if override_s is None else self.make_initial_state(override_s)
+        self.u = u
+        make_dynamics = self.make_dynamics if self.disturbance is None else self.disturbed_dynamics
+        self.dynamics = make_dynamics(road_z=road_z, road_z_dot=road_z_dot)
+        self.s = self._integrate() if state is None else state
         self.es = self.dynamics.compute_extended_state(self.s)
         self.step_count += 1
         self.total_step_count += 1
@@ -151,11 +323,11 @@ class GPUVectorizedCarEnv:
         if self.train:
             reward = self.reward()
         else:
-            reward = torch.zeros(self.n, device=self.device)
+            reward = self.s.new_zeros(self.n)
         done = self.done()
         info = self.info()
         self.current_obs = obs
-        if torch.all(done) and self.saved_data:
+        if not self.is_14dof and torch.all(done) and self.saved_data:
             basename = time.strftime("%Y%m%d-%H%M%S")
             Path("data").mkdir(parents=True, exist_ok=True)
             with open(os.path.join("data", basename + ".csv"), 'w') as f:
@@ -178,7 +350,16 @@ class GPUVectorizedCarEnv:
 
     def render(self, **kwargs):
         """Save rollout data to emulate rendering."""
-        self.saved_data.append((self.s[0, :].cpu(), self.u[0, :].cpu(), self.es[0, :].cpu(), self.current_obs[0, :].cpu()))
+        if self.is_14dof:
+            self.rollout_recorder.append(
+                self.s[0], self.u[0], self.es[0], self.current_obs[0], step=int(self.step_count[0]),
+            )
+        else:
+            self.saved_data.append((self.s[0, :].cpu(), self.u[0, :].cpu(), self.es[0, :].cpu(), self.current_obs[0, :].cpu()))
+
+    def save_rollout(self, output_dir="data"):
+        """Save a recorded 14-DOF rollout to PTH and CSV."""
+        return self.rollout_recorder.save(output_dir)
 
     def detach(self):
         """Clear the gradient stored in the current state of the environment."""
@@ -188,52 +369,28 @@ class GPUVectorizedCarEnv:
 
 if __name__ == "__main__":
     from matplotlib import pyplot as plt
-    from tqdm import tqdm
-    import time
 
-    # Compare solvers
-    env_euler = GPUVectorizedCarEnv("xcar", 1, solver="euler", drivetrain="iwd")
-    env_rk = GPUVectorizedCarEnv("xcar", 1, solver="dopri5", drivetrain="iwd")
-    
-    traj_euler = [env_euler.reset().cpu().numpy()]
-    traj_rk = [env_rk.reset().cpu().numpy()]
-    
-    # Test trajectory with varying inputs
-    for i in range(500):
-        if i < 100:
-            u = [0., 2., 2., 2., 2.]  # Straight acceleration
-        elif i < 200:
-            u = [0.4, 4., 3., 4., 3.]  # Left turn with differential speeds
-        elif i < 300:
-            u = [-0.4, 3., 4., 3., 4.]  # Right turn with differential speeds
-        elif i < 400:
-            u = [0., 4., -4., 4., -4.]  # Spin in place
-        else:
-            u = [0.2, 3., 3., 3., 3.]  # Gentle right turn
-            
-        s_euler, _, _, _ = env_euler.step(torch.tensor([u], device=torch.device("cuda:0")))
-        s_rk, _, _, _ = env_rk.step(torch.tensor([u], device=torch.device("cuda:0")))
-        traj_euler.append(s_euler.cpu().numpy())
-        traj_rk.append(s_rk.cpu().numpy())
-        print(f"Step {i} done")
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    env = GPUVectorizedCarEnv("xcar", 1, device=device, vehicle_model="14dof")
+    # Accelerate, steer left and right with active suspension, then brake.
+    commands = torch.tensor([
+        [0.00, 0.12, 0.12, 0.12, 0.12, 0.0, 0.0, 0.0, 0.0],
+        [0.25, 0.10, 0.10, 0.12, 0.12, 1.0, -1.0, 1.0, -1.0],
+        [-0.25, 0.08, 0.08, 0.10, 0.10, -1.0, 1.0, -1.0, 1.0],
+        [0.00, -0.10, -0.10, -0.10, -0.10, 0.0, 0.0, 0.0, 0.0],
+    ], device=env.device, dtype=env.dtype)
+    states = [env.reset()[0]]
+    for action in commands:
+        for _ in range(50):
+            obs, _, _, _ = env.step(action[None, :])
+            states.append(obs[0])
+    states = torch.stack(states).cpu().numpy()
+    time_s = np.arange(len(states)) * env.dt
 
-    # Plot trajectories
-    plt.figure(dpi=300)
-    plt.plot([s[0][0] for s in traj_euler], [s[0][1] for s in traj_euler], label="Euler")
-    plt.plot([s[0][0] for s in traj_rk], [s[0][1] for s in traj_rk], label="RK5")
-    plt.legend()
-    plt.axis("equal")
-    plt.title("Half-DOF Car Model Trajectories")
-    plt.xlabel("X position")
-    plt.ylabel("Y position")
-    plt.savefig("half_dof_car_trajectories.png")
-
-    plt.figure(dpi=300)
-    plt.plot([s[0][2] for s in traj_euler], label="Euler")
-    plt.plot([s[0][0] for s in traj_rk], [s[0][1] for s in traj_rk], label="RK5")
-    plt.legend()
-    plt.title("Half-DOF Car Model Trajectories")
-    plt.xlabel("Time step")
-    plt.ylabel("Psi")
-    plt.savefig("half_dof_car_psi.png")
-    
+    figure, (trajectory, yaw) = plt.subplots(1, 2, figsize=(9, 4), constrained_layout=True)
+    figure.suptitle("XCar 14-DOF maneuver")
+    trajectory.plot(states[:, 0], states[:, 1])
+    trajectory.set(xlabel="X (m)", ylabel="Y (m)", aspect="equal")
+    yaw.plot(time_s, states[:, 2])
+    yaw.set(xlabel="Time (s)", ylabel="Yaw (rad)")
+    figure.savefig("14dof_car_demo.png", dpi=160)

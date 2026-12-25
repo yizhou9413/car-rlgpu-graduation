@@ -70,9 +70,29 @@ Training scripts are provided for each environment in the `experiments` director
 python run.py train fixed_circle_iwd \
     --car-preset xcar \
     --device cuda:0 \
-    --num-parallel 100000 \
+    --num-parallel 1024 \
     --epochs 500
 ```
+
+### Fixed-circle drifting with the 14-DOF model
+
+`fixed_circle_iwd` defaults to the 14-DOF model and batched PPO. Use `--algorithm sac` or `--algorithm td3` to select a different CleanRL algorithm, and pass the same choice when evaluating its checkpoint. The vehicle presets are `xcar`, `compact_ev`, `sport_sedan_ev`, `track_supercar_ev`, `luxury_suv_ev`, and `loaded_van_ev`. Select a preset with `--car-preset`.
+
+```bash
+python run.py train fixed_circle_iwd --car-preset compact_ev --num-parallel 1024 --epochs 500
+python run.py test fixed_circle_iwd --car-preset compact_ev --output-dir data
+python experiments/fixed_circle_iwd/plot.py
+```
+
+A one-epoch SAC smoke test can run with eight CPU environments.
+
+```bash
+python run.py train fixed_circle_iwd --algorithm sac --device cpu --num-parallel 8 \
+    --horizon 8 --epochs 1 --batch-size 16 --learning-starts 0
+python run.py test fixed_circle_iwd --algorithm sac --device cpu --max-eval-steps 10
+```
+
+The environment accepts steering in radians, four wheel torques in N·m, and four active suspension forces in N. The wheel order is front right, front left, rear right, rear left. The default solver uses two RK4 substeps per control step. Evaluation writes CSV and PTH files with the physical commands, vehicle states, and tyre and suspension diagnostics. The original fixed-circle policy runs with `--vehicle-model planar` and the `rl_games` dependency.
 
 Common training flags:
 - `--car-preset`: Vehicle configuration (xcar, racecar, sensorcar)

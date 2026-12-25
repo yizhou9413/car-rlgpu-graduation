@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cleanrl"
+version = "2.0.0b1"
+description = "PyTorch continuous-action algorithms for the vehicle project and Gymnasium"
+authors = [{ name = "Costa Huang", email = "costa.huang@outlook.com" }]
+requires-python = ">=3.8"
+readme = "README.md"
+license = {file = "LICENSE"}
+dependencies = ["torch", "tensorboard>=2.10"]
+
+[project.optional-dependencies]
+gym = [
+    "gymnasium>=0.29.1,<1",
+    "numpy",
+    "tyro",
+]
+mujoco = ["gymnasium[mujoco]>=0.29.1,<1"]
+video = ["moviepy>=1,<2", "pygame"]
+
+[tool.setuptools.packages.find]
+include = ["cleanrl", "cleanrl_utils", "cleanrl_utils.evals"]

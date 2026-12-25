@@ -1,77 +1,124 @@
-from matplotlib import pyplot as plt
-import matplotlib as mpl
-mpl.rcParams['figure.dpi'] = 300
-import glob
-import os
-import torch
 import argparse
+from pathlib import Path
+
 import numpy as np
+import torch
+from matplotlib import pyplot as plt
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--filename", type=str, default=None)
-args = parser.parse_args()
 
-list_of_files = glob.glob('data/*')
-latest_file = max(list_of_files, key=os.path.getctime)
-data = torch.load(latest_file)
+WHEELS = ("FR", "FL", "RR", "RL")
 
-filename = latest_file if args.filename is None else args.filename
 
-fig, axs = plt.subplots(6, 1, sharex=True)
-axs[0].plot([es[7] for (s, u, es, _) in data])
-axs[0].set_ylabel(r"$\beta$")
+def plot_signal(ax, time, values, label, series=()):
+    lines = ax.plot(time, values)
+    ax.set_ylabel(label)
+    ax.grid(alpha=0.25)
+    if series:
+        ax.legend(lines, series, ncol=len(series), fontsize="small")
 
-axs[1].plot([es[6] for (s, u, es, _) in data])
-axs[1].set_ylabel(r"$V$")
 
-axs[2].plot([u[0] for (s, u, es, _) in data])
-axs[2].set_ylabel(r"$\delta$")
+def plot_14dof(data, output):
+    time = data["time_s"].numpy()
+    state, action, diagnostics = (data[name].numpy() for name in ("state", "action", "diagnostics"))
+    state_cols, diag_cols = (data["columns"][name] for name in ("state", "diagnostics"))
+    state_index = {name: index for index, name in enumerate(state_cols)}
+    diag_index = {name: index for index, name in enumerate(diag_cols)}
+    fig, axes = plt.subplots(4, 2, figsize=(10, 9), sharex=True, constrained_layout=True)
+    signals = (
+        (diagnostics[:, diag_index["speed_m_s"]], "Speed [m/s]", ()),
+        (diagnostics[:, diag_index["sideslip_rad"]], "Sideslip [rad]", ()),
+        (action[:, 0], "Steering [rad]", ()),
+        (state[:, state_index["yaw_rate_rad_s"]], "Yaw rate [rad/s]", ()),
+        (action[:, 1:5], "Wheel torque [N·m]", WHEELS),
+        (state[:, [state_index[f"omega_{wheel.lower()}_rad_s"] for wheel in WHEELS]], "Wheel speed [rad/s]", WHEELS),
+        (diagnostics[:, [diag_index[f"longitudinal_slip_{wheel.lower()}"] for wheel in WHEELS]],
+         "Longitudinal slip", WHEELS),
+        (diagnostics[:, [diag_index["ax_world_m_s2"], diag_index["ay_world_m_s2"]]],
+         "Acceleration [m/s²]", ("World X", "World Y")),
+    )
+    for ax, (values, label, series) in zip(axes.flat, signals):
+        plot_signal(ax, time, values, label, series)
+    for ax in axes[-1]:
+        ax.set_xlabel("Time [s]")
+    fig.savefig(f"{output}_state.png", dpi=180)
+    plt.close(fig)
 
-axs[3].plot([u[1] for (s, u, es, _) in data], label="f")
-axs[3].plot([u[2] for (s, u, es, _) in data], label="r")
-axs[3].legend()
-axs[3].set_ylabel(r"$\omega$")
+    fig, axes = plt.subplots(3, 2, figsize=(10, 7.5), sharex=True, constrained_layout=True)
+    signals = (
+        (state[:, state_index["heave_m"]], "Body heave [m]", ()),
+        (state[:, [state_index["roll_rad"], state_index["pitch_rad"]]], "Body angle [rad]", ("Roll", "Pitch")),
+        (diagnostics[:, diag_index["heave_accel_m_s2"]], "Heave acceleration [m/s²]", ()),
+        (diagnostics[:, [diag_index[f"fz_{wheel.lower()}_n"] for wheel in WHEELS]], "Tyre load [N]", WHEELS),
+        (action[:, 5:9], "Active suspension command [N]", WHEELS),
+        (diagnostics[:, [diag_index[f"suspension_force_{wheel.lower()}_n"] for wheel in WHEELS]],
+         "Total suspension force [N]", WHEELS),
+    )
+    for ax, (values, label, series) in zip(axes.flat, signals):
+        plot_signal(ax, time, values, label, series)
+    for ax in axes[-1]:
+        ax.set_xlabel("Time [s]")
+    fig.savefig(f"{output}_suspension.png", dpi=180)
+    plt.close(fig)
+    return state[:, :3], data["metadata"].get("reference_radius_m", 1.0)
 
-axs[3].set_xlabel("Step")
 
-axs[4].plot([es[16] for (s, u, es, _) in data], label="f")
-axs[4].plot([es[17] for (s, u, es, _) in data], label="r")
-axs[4].set_ylabel(r"$s$")
-# axs[4].set_ylim(0, 2)
-axs[4].legend()
+def plot_planar(data, output):
+    state, action, diagnostics, _ = (torch.stack(series).numpy() for series in zip(*data))
+    steps = np.arange(len(data))
+    fig, axes = plt.subplots(3, 2, figsize=(10, 7.5), sharex=True, constrained_layout=True)
+    signals = (
+        (diagnostics[:, 7], "Sideslip [rad]", ()),
+        (diagnostics[:, 6], "Speed [m/s]", ()),
+        (action[:, 0], "Steering [rad]", ()),
+        (action[:, 1:3], "Wheel speed command [m/s]", ("Front", "Rear")),
+        (diagnostics[:, 16:20], "Longitudinal slip", WHEELS),
+        (diagnostics[:, 20:24], "Lateral slip", WHEELS),
+    )
+    for ax, (values, label, series) in zip(axes.flat, signals):
+        plot_signal(ax, steps, values, label, series)
+    for ax in axes[-1]:
+        ax.set_xlabel("Step")
+    fig.savefig(f"{output}_state.png", dpi=180)
+    plt.close(fig)
+    return state[:, :3], 1.0
 
-axs[5].plot([es[12] for (s, u, es, _) in data], label="f")
-axs[5].plot([es[14] for (s, u, es, _) in data], label="r")
-axs[5].set_ylabel(r"$s_x$")
-# axs[5].set_ylim(-2, 1)
-axs[5].legend()
 
-axs[5].set_xlabel("Step")
-plt.savefig(f"{filename}_state.png")
+def plot_trajectory(pose, radius, output):
+    fig, ax = plt.subplots(constrained_layout=True)
+    theta = np.linspace(0, 2 * np.pi, 200)
+    ax.plot(pose[:, 0], pose[:, 1], label="Vehicle")
+    ax.plot(radius * np.cos(theta), radius * (1 + np.sin(theta)), "r--", label="Reference")
+    positions = pose[::max(1, len(pose) // 20)]
+    ax.quiver(positions[:, 0], positions[:, 1], np.cos(positions[:, 2]), np.sin(positions[:, 2]),
+              angles="xy", scale_units="xy", scale=1 / (0.15 * radius))
+    ax.set_aspect("equal", "box")
+    ax.set_xlabel("X [m]")
+    ax.set_ylabel("Y [m]")
+    ax.legend()
+    fig.savefig(f"{output}_trajectory.png", dpi=180)
+    plt.close(fig)
 
-# Plot the trajectory
-fig, ax = plt.subplots(1, 1)
-theta = np.linspace(0, 2 * np.pi, 100)
-x = [s[0] for (s, u, es, _) in data]
-y = [s[1] for (s, u, es, _) in data]
-psi = [s[2] for (s, u, es, _) in data]
 
-# Plot the path of the car
-radius = 1.
-ax.plot(x, y)
-ax.plot(radius * np.cos(theta), radius + radius * np.sin(theta), 'r--')
-ax.set_aspect('equal', 'box')
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-file", type=Path)
+    parser.add_argument("--filename", type=Path)
+    args = parser.parse_args()
+    data_file = args.data_file
+    if data_file is None:
+        data_file = max(Path("data").glob("*.pth"), key=lambda path: path.stat().st_mtime_ns, default=None)
+        if data_file is None:
+            parser.error("No rollout PTH files in data/. Pass --data-file to select a saved rollout.")
+    output = args.filename if args.filename is not None else data_file.with_suffix("")
+    data = torch.load(data_file, map_location="cpu", weights_only=True)
+    if isinstance(data, dict):
+        if data.get("format_version") != 1:
+            parser.error("Unsupported rollout format version.")
+        pose, radius = plot_14dof(data, output)
+    else:
+        pose, radius = plot_planar(data, output)
+    plot_trajectory(pose, radius, output)
 
-# Plot the orientation of the car
-indices = [i for i in range(0, len(data), 100)]
-for idx in indices:
-    x_, y_ = x[idx], y[idx]
-    psi_ = psi[idx] * 180 / np.pi
 
-    length = 0.15
-    dx = length * np.cos(np.radians(psi_))
-    dy = length * np.sin(np.radians(psi_))
-    ax.arrow(x_, y_, dx, dy, head_width=0.08, head_length=0.08, fc='r', ec='r')
-
-plt.savefig(f"{filename}_trajectory.png")
-
+if __name__ == "__main__":
+    main()
