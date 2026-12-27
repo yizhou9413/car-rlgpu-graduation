@@ -83,15 +83,21 @@ def plot_planar(data, output):
     return state[:, :3], 1.0
 
 
-def plot_trajectory(pose, radius, output):
+def plot_trajectory(pose, radius, output, reference=None):
     fig, ax = plt.subplots(constrained_layout=True)
-    theta = np.linspace(0, 2 * np.pi, 200)
+    if reference is None:
+        theta = np.linspace(0, 2 * np.pi, 200)
+        reference = np.stack((radius * np.cos(theta), radius * (1 + np.sin(theta))), axis=1)
+        ax.set_aspect("equal", "box")
+    else:
+        reference = np.asarray(reference)
+        fig.set_size_inches(11, 4)
+        ax.grid(alpha=.25)
     ax.plot(pose[:, 0], pose[:, 1], label="Vehicle")
-    ax.plot(radius * np.cos(theta), radius * (1 + np.sin(theta)), "r--", label="Reference")
+    ax.plot(reference[:, 0], reference[:, 1], "r--", label="Reference")
     positions = pose[::max(1, len(pose) // 20)]
     ax.quiver(positions[:, 0], positions[:, 1], np.cos(positions[:, 2]), np.sin(positions[:, 2]),
               angles="xy", scale_units="xy", scale=1 / (0.15 * radius))
-    ax.set_aspect("equal", "box")
     ax.set_xlabel("X [m]")
     ax.set_ylabel("Y [m]")
     ax.legend()
@@ -101,15 +107,24 @@ def plot_trajectory(pose, radius, output):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-file", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--data-file", type=Path)
+    source.add_argument("--run-dir", type=Path, help="Training or evaluation directory")
     parser.add_argument("--filename", type=Path)
     args = parser.parse_args()
     data_file = args.data_file
     if data_file is None:
-        data_file = max(Path("data").glob("*.pth"), key=lambda path: path.stat().st_mtime_ns, default=None)
+        if args.run_dir is None:
+            runs = Path(__file__).resolve().parents[2] / "runs"
+            candidates = (*runs.glob("fixed_circle_iwd-*/evaluations/*/*.pth"), *runs.glob("fixed_circle_iwd-*/*.pth"))
+        else:
+            candidates = (*args.run_dir.glob("*.pth"), *args.run_dir.glob("evaluations/*/*.pth"))
+        data_file = max(candidates, key=lambda path: path.stat().st_mtime_ns, default=None)
         if data_file is None:
-            parser.error("No rollout PTH files in data/. Pass --data-file to select a saved rollout.")
-    output = args.filename if args.filename is not None else data_file.with_suffix("")
+            parser.error("No saved rollout found. Select it with --run-dir or --data-file.")
+    output = data_file.with_suffix("")
+    if args.filename is not None:
+        output = data_file.parent / args.filename
     data = torch.load(data_file, map_location="cpu", weights_only=True)
     if isinstance(data, dict):
         if data.get("format_version") != 1:
@@ -117,7 +132,8 @@ def main():
         pose, radius = plot_14dof(data, output)
     else:
         pose, radius = plot_planar(data, output)
-    plot_trajectory(pose, radius, output)
+    reference = data["metadata"].get("reference_xy_m") if isinstance(data, dict) else None
+    plot_trajectory(pose, radius, output, reference)
 
 
 if __name__ == "__main__":

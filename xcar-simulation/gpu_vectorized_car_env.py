@@ -7,14 +7,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import yaml
 
 try:
     from gymnasium.spaces import Box
 except ImportError:
     from gym.spaces import Box
 
-from IWDCarDynamics import ChassisParams, IWDCarDynamics
+from IWDCarDynamics import IWDCarDynamics
+from vehicle_parameters import BODY_KEYS, TYRE_KEYS, chassis_tensors, load_preset
 
 
 class GPUVectorizedCarEnv:
@@ -23,6 +23,8 @@ class GPUVectorizedCarEnv:
     The 14-DOF action is axle steer in radians, four signed wheel torques in
     N m, and four signed suspension forces in N, ordered FR, FL, RR, RL.
     """
+
+    reward_on_eval = False
 
     def __init__(
         self,
@@ -38,6 +40,7 @@ class GPUVectorizedCarEnv:
         initial_state=None,
         *,
         vehicle_model="planar",
+        preset_config=None,
         rk4_substeps=2,
         road_z=None,
         road_z_dot=None,
@@ -87,22 +90,18 @@ class GPUVectorizedCarEnv:
         self.state_space = self.observation_space
         self.drivetrain = drivetrain
 
-        with Path(__file__).with_name("presets.yaml").open() as f:
-            presets = yaml.safe_load(f)
-        if preset_name not in presets:
-            raise ValueError(f"Unknown vehicle preset {preset_name!r}")
-        preset = presets[preset_name]
+        self.preset_data = preset = load_preset(preset_name, preset_config, self.is_14dof)
         params = preset["parameters"]
-        body = [params[key] for key in ("lF", "lR", "m", "h", "g", "Iz", "T")]
+        body = [params[key] for key in BODY_KEYS]
         self.p_body = self._tensor([*body, params.get("rF", 0.0)]).expand(n, -1).clone()
-        self.p_tyre = self._tensor([params[key] for key in ("B", "C", "D", "E")]).expand(n, -1).clone()
+        self.p_tyre = self._tensor([params[key] for key in TYRE_KEYS]).expand(n, -1).clone()
+        if not (torch.isfinite(self.p_body).all() & torch.isfinite(self.p_tyre).all()):
+            raise ValueError(f"Preset {preset_name!r} exceeds the simulation dtype")
 
         if self.is_14dof:
-            if "actuators" not in preset:
-                raise ValueError(f"Preset {preset_name!r} has no 14-DOF actuator limits")
             from rollout_recording import RolloutRecorder
 
-            self.chassis = ChassisParams(**preset.get("chassis", {}))
+            self.chassis = chassis_tensors(preset["chassis"], self.p_body)
             limits = preset["actuators"]
             scale = np.array(
                 [limits["max_steer"], *([limits["max_torque"]] * 4), *([limits["max_f_act"]] * 4)],
@@ -146,6 +145,7 @@ class GPUVectorizedCarEnv:
         self.s = self.make_initial_state(planar_state)
         self.current_obs = None
         self.dynamics = None
+        self.adversary = None
         self.disturbance_param = disturbance_param
         self.disturbance = self.p_body.new_zeros((n, 8)) if disturbance_param is not None else None
         self.step_count = torch.zeros(self.n, dtype=torch.int64, device=self.device)
@@ -200,15 +200,16 @@ class GPUVectorizedCarEnv:
         if state.shape[1] == self.dynamics_state_dim:
             return state.clone()
 
-        track, radius = p_body[:, 6], p_body[:, 7]
-        front_track = track if self.chassis.front_track is None else torch.full_like(track, self.chassis.front_track)
-        rear_track = track if self.chassis.rear_track is None else torch.full_like(track, self.chassis.rear_track)
+        front_track = self.chassis["front_track"]
+        rear_track = self.chassis["rear_track"]
+        if env_mask is not None:
+            front_track = front_track[env_mask]
+            rear_track = rear_track[env_mask]
         corner_y = torch.stack((-front_track, front_track, -rear_track, rear_track), dim=1) / 2
         yaw, vx_world, vy_world, yaw_rate = state[:, 2:6].unbind(1)
         vx_body = torch.cos(yaw) * vx_world + torch.sin(yaw) * vy_world
         vx_corner = vx_body[:, None] - corner_y * yaw_rate[:, None]
-        radius = torch.where(radius == 0, self.chassis.wheel_radius, radius)
-        omega = vx_corner / radius[:, None]
+        omega = vx_corner / p_body[:, 7:8]
         vertical_state = state.new_zeros((state.shape[0], 14))
         return torch.cat((state, vertical_state, omega), dim=1)
 
@@ -251,6 +252,13 @@ class GPUVectorizedCarEnv:
     def get_number_of_agents(self):
         return self.n
 
+    def configure_adversary(self, groups, config):
+        from adversary import VehicleAdversary
+
+        if not self.is_14dof:
+            raise ValueError("Vehicle disturbances require the 14-DOF model")
+        self.adversary = VehicleAdversary(self, groups, config)
+
     def make_dynamics(self, *, road_z=None, road_z_dot=None):
         """Build the dynamics for the current action without updating noise."""
         if self.is_14dof:
@@ -258,6 +266,8 @@ class GPUVectorizedCarEnv:
             road_z_dot = self.road_z_dot if road_z_dot is None else self._road_tensor(road_z_dot, "road_z_dot")
             return IWDCarDynamics(
                 self.u, self.p_body, self.p_tyre, disturbance=self.disturbance,
+                external_loads=self.adversary.loads if self.adversary is not None else None,
+                parameter_offsets=self.adversary.parameters if self.adversary is not None else None,
                 drivetrain=self.drivetrain, chassis=self.chassis, road_z=road_z, road_z_dot=road_z_dot,
             )
         return IWDCarDynamics(self.cast_action(self.u), self.p_body, self.p_tyre, disturbance=self.disturbance)
@@ -269,6 +279,8 @@ class GPUVectorizedCarEnv:
 
     def reset(self):
         self.randomize()
+        if self.adversary is not None:
+            self.adversary.reset()
         self.s = self.reset_state()
         self.u = self.s.new_zeros((self.n, self.num_actions))
         if self.disturbance is not None:
@@ -303,14 +315,21 @@ class GPUVectorizedCarEnv:
 
         return odeint_adjoint(self.dynamics, s, s.new_tensor([0.0, self.dt]), method=self.solver)[1]
 
-    def step(self, u, override_s=None, *, road_z=None, road_z_dot=None):
+    def step(self, u, override_s=None, *, road_z=None, road_z_dot=None, adversary_action=None):
         u = self._tensor(u)
         if self.is_14dof:
             if u.shape != (self.n, self.num_actions):
                 raise ValueError(f"Physical actions must have shape ({self.n}, {self.num_actions})")
-            if not torch.isfinite(u).all():
-                raise ValueError("Physical actions must be finite")
-            u = u.clamp(-self.action_scale, self.action_scale)
+            if self.adversary is None:
+                if not torch.isfinite(u).all():
+                    raise ValueError("Physical actions must be finite")
+                u = u.clamp(-self.action_scale, self.action_scale)
+            else:
+                if adversary_action is None:
+                    adversary_action = torch.zeros_like(self.adversary.raw)
+                u = self.adversary.apply(u, self._tensor(adversary_action), self.action_scale)
+        if self.adversary is None and adversary_action is not None:
+            raise ValueError("Configure a vehicle adversary before supplying adversary actions")
         state = None if override_s is None else self.make_initial_state(override_s)
         self.u = u
         make_dynamics = self.make_dynamics if self.disturbance is None else self.disturbed_dynamics
@@ -320,7 +339,7 @@ class GPUVectorizedCarEnv:
         self.step_count += 1
         self.total_step_count += 1
         obs = self.obs()
-        if self.train:
+        if self.train or self.reward_on_eval:
             reward = self.reward()
         else:
             reward = self.s.new_zeros(self.n)
@@ -348,11 +367,15 @@ class GPUVectorizedCarEnv:
             exit(0)
         return obs, reward, done, info
 
+    def rollout_signals(self):
+        return self.adversary.signals() if self.adversary is not None else {}
+
     def render(self, **kwargs):
         """Save rollout data to emulate rendering."""
         if self.is_14dof:
             self.rollout_recorder.append(
                 self.s[0], self.u[0], self.es[0], self.current_obs[0], step=int(self.step_count[0]),
+                extra=self.rollout_signals(),
             )
         else:
             self.saved_data.append((self.s[0, :].cpu(), self.u[0, :].cpu(), self.es[0, :].cpu(), self.current_obs[0, :].cpu()))

@@ -1,0 +1,19 @@
+defaults:
+  num_parallel: 64
+  horizon: 32
+  epochs: 1000
+  mlp_size_last: 64
+  lr_schedule: constant
+  gamma: 0.99
+  save_freq: 10
+  buffer_size: 262144
+  batch_size: 256
+  learning_starts: 4096
+
+algorithm:
+  learning_rate: 0.0003
+  tau: 0.005
+  policy_delay: 2
+  policy_noise: 0.2
+  noise_clip: 0.5
+  exploration_noise: 0.1

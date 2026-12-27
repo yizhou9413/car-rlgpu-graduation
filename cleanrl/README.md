@@ -10,32 +10,38 @@ For research that uses these implementations, cite Huang et al. (2022),
 ## Vehicle training
 
 Run these commands from the vehicle project root using its Python environment.
-The fixed-circle task defaults to PPO. Use `--algorithm sac` or `--algorithm td3`
-for off-policy training and select the same algorithm during evaluation.
+Select `run_ppo.py`, `run_sac.py`, `run_td3.py` or `run_rarl.py` in
+[`training/runners/`](../training/runners/) and use the same script for training and evaluation.
 
 ```sh
-python run.py train fixed_circle_iwd --algorithm sac --epochs 1 --horizon 8 --num-parallel 4 --buffer-size 256 --batch-size 16 --learning-starts 0
-python run.py test fixed_circle_iwd --algorithm sac --max-eval-steps 30 --output-dir data
+python training/runners/run_sac.py train --epochs 1 --horizon 8 --num-parallel 4 --buffer-size 256 --batch-size 16 --learning-starts 0
+python training/runners/run_sac.py test --max-eval-steps 30
 ```
 
 The vehicle runner imports `cleanrl.vehicle_ppo` for PPO and
 `cleanrl.vehicle_offpolicy` for SAC and TD3. Both modules expose
-`train(args, env, config)` and `evaluate(args, env)`, and use the existing
+`train(args, env, config, directory)` and `evaluate(args, env, directory)`, and use the existing
 PyTorch installation and batched Torch environment.
 
-Training collects `epochs * horizon * env.n` transitions. The replay capacity,
+The [vehicle RARL runner](../README.md#rarl-with-physical-disturbances) adapts
+the alternating zero-sum updates in `safe-control-gym/rarl/rarl.py` to two
+batched vehicle PPO policies. Each epoch adds one full rollout per update
+of either policy.
+
+PPO, SAC and TD3 collect `epochs * horizon * env.n` transitions. The replay capacity,
 warmup, and batch size are measured in transitions. After warmup, the learner
 samples with replacement and takes one critic update per vector step. SAC
 updates its policy and temperature at every update. TD3 updates its policy and
-target networks every second critic update. Both use the runner's
-`learning_rate` at a constant rate.
+target networks every second critic update by default. Learning rate and
+algorithm-specific options are configured in [SAC](../training/configs/sac.yaml)
+and [TD3](../training/configs/td3.yaml).
 
-Evaluation loads `latest.pt` by default. PPO keeps the directory
-`runs/<env>_<exp-name>/cleanrl_14dof/<car-preset>/`. SAC and TD3 each use
-their own `<algorithm>/` subdirectory.
-Select `epoch_N.pt` with `--epoch-index N` or supply `--checkpoint /path/to/model.pt`.
-Checkpoints contain policy weights and the environment metadata needed for evaluation.
-The runner writes PTH and CSV rollout files under `--output-dir`.
+The default vehicle is `sport_sedan_ev`. Each training run stores its resolved
+settings in `run.yaml` and policy weights in `checkpoints/` inside its own
+experiment directory under `runs/`. Evaluate a particular run with
+`--run-dir` and select a saved epoch with `--epoch-index N`. Rollouts and their
+settings are saved together under the run's `evaluations/` directory.
+[Experiment directory guide](../README.md#experiment-directories)
 
 ## Gymnasium references
 

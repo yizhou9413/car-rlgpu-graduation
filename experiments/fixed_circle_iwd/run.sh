@@ -1,11 +1,20 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 algorithm="${ALGORITHM:-ppo}"
+case "$algorithm" in
+    ppo|sac|td3|rarl) runner="$script_dir/../../training/runners/run_$algorithm.py" ;;
+    *) printf 'Unknown algorithm %s\n' "$algorithm" >&2; exit 2 ;;
+esac
 
-python ../../run.py train fixed_circle_iwd --vehicle-model 14dof --algorithm "$algorithm" --car-preset xcar \
-    --mlp-size-last 16 --horizon 20 --epochs 500 \
-    --disturbed --randomize-tyre small --exp-name default --quiet
-python ../../run.py test fixed_circle_iwd --vehicle-model 14dof --algorithm "$algorithm" --car-preset xcar \
-    --exp-name default --quiet
-python plot.py --filename circle_exp
+if [ "$algorithm" != rarl ]; then
+    set -- --disturbed --randomize-tyre small "$@"
+fi
+training=$(python "$runner" train fixed_circle_iwd \
+    --mlp-size-last 16 --horizon 20 --epochs 500 --quiet "$@")
+printf '%s\n' "$training"
+run_dir=$(printf '%s\n' "$training" | sed -n 's/^Run directory: //p')
+evaluation=$(python "$runner" test fixed_circle_iwd --run-dir "$run_dir" --quiet)
+printf '%s\n' "$evaluation"
+eval_dir=$(printf '%s\n' "$evaluation" | sed -n 's/^Run directory: //p')
+python "$script_dir/plot.py" --run-dir "$eval_dir"

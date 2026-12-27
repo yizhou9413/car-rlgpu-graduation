@@ -1,0 +1,75 @@
+defaults:
+  num_parallel: 1024
+  horizon: 32
+  epochs: 1000
+  mini_epochs: 5
+  mlp_size_last: 64
+  lr_schedule: constant
+  gamma: 0.99
+  save_freq: 10
+  # One epoch alternates these numbers of complete PPO rollouts and updates.
+  agent_iterations: 1
+  adversary_iterations: 1
+  adv_groups: abc  # a, b, c, ab, ac, bc, abc or none
+
+algorithm:
+  learning_rate: 0.0003
+  adversary_learning_rate: 0.0003
+  tau: 0.95
+  normalize_advantage: true
+  e_clip: 0.2
+  clip_value: true
+  critic_coef: 2.0
+  grad_norm: 1.0
+  adversary:
+    strength_sampling: episode  # episode, step, or none (k = 1)
+    hold_height_mass: false  # latch channels 8:10 on the first action after each reset
+    abc_scale: {a: 0.6, b: 0.8, c: 0.6}  # only when all three groups are selected
+    # Full symmetric bounds for single and two-group runs. Zero disables a channel.
+    limits:
+      a:
+        fy_ext_n: 2200.0
+        mz_ext_nm: 2000.0
+        mx_ext_nm: 1200.0
+        my_ext_nm: 1800.0
+      b:
+        delta_mu_l: 0.20
+        delta_mu_r: 0.20
+        delta_bx_ratio: 0.20  # Bx' = Bx * (1 + delta_bx_ratio)
+        delta_by_ratio: 0.20
+        delta_height_m: 0.06
+        delta_sprung_mass_kg: 200.0
+      c:
+        delta_steer_rad: 0.035  # front axle angle
+        delta_torque_fr_nm: 150.0
+        delta_torque_fl_nm: 150.0
+        delta_torque_rr_nm: 150.0
+        delta_torque_rl_nm: 150.0
+        delta_active_suspension_fr_n: 600.0
+        delta_active_suspension_fl_n: 600.0
+        delta_active_suspension_rr_n: 600.0
+        delta_active_suspension_rl_n: 600.0
+    # Per-channel time constants in seconds. alpha = dt / (tau + dt).
+    tau:
+      a:
+        fy_ext_n: 0.15
+        mz_ext_nm: 0.12
+        mx_ext_nm: 0.15
+        my_ext_nm: 0.15
+      b:
+        delta_mu_l: 0.35
+        delta_mu_r: 0.35
+        delta_bx_ratio: 0.50
+        delta_by_ratio: 0.50
+        delta_height_m: 2.00
+        delta_sprung_mass_kg: 2.00
+      c:
+        delta_steer_rad: 0.10
+        delta_torque_fr_nm: 0.08
+        delta_torque_fl_nm: 0.08
+        delta_torque_rr_nm: 0.08
+        delta_torque_rl_nm: 0.08
+        delta_active_suspension_fr_n: 0.08
+        delta_active_suspension_fl_n: 0.08
+        delta_active_suspension_rr_n: 0.08
+        delta_active_suspension_rl_n: 0.08

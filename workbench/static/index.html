@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>车研 · 训练监控</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap top-inner">
+      <a class="brand" href="#overview" aria-label="车研 Vehicle Lab">
+        <svg viewBox="0 0 40 32" aria-hidden="true"><path fill="currentColor" d="M0 4h8l10 18L28 4h9L22 30h-8Z"/><path fill="#36d7b7" d="M12 4h12l-6 11Z"/></svg>
+        <strong>车研</strong><span>VEHICLE LAB</span>
+      </a>
+      <nav aria-label="工作台">
+        <a href="#overview" class="active" data-icon="grid">训练总览</a>
+        <a href="#returns" data-icon="trend">回报分析</a>
+        <a href="#records" data-icon="table">采样记录</a>
+        <a href="#architecture" data-icon="settings">运行配置</a>
+      </nav>
+      <div class="top-status">
+        <span class="status-chip" id="source-status"><i></i><span>演示模式</span></span>
+        <span id="last-update"></span>
+        <button id="theme" class="icon-btn" data-icon="moon" aria-label="切换深色模式" title="切换深色模式"></button>
+      </div>
+    </div>
+  </header>
+  <main id="overview" class="wrap">
+    <div class="run-bar">
+      <div class="run-title">
+        <h1 id="scene-tag"></h1><span id="algo-tag"></span>
+        <span class="run-meta" id="source-hint"></span>
+      </div>
+      <div class="header-actions">
+        <div class="sources">
+          <select id="algorithm" aria-label="筛选训练算法"><option value="">全部算法</option></select>
+          <select id="source" aria-label="选择训练运行"></select>
+        </div>
+        <button class="btn" id="pause" aria-pressed="false" title="暂停浏览器画面，训练将继续运行" data-icon="pause">暂停画面</button>
+        <button class="btn primary" id="resample" data-icon="shuffle">随机抽样</button>
+      </div>
+    </div>
+
+    <section class="summary" aria-label="运行指标">
+      <div class="stat">
+        <div class="stat-label" data-icon="steps">全局采样步数</div>
+        <div class="stat-row"><strong id="steps"></strong><span id="percent"></span></div>
+        <div class="progress"><div id="progress-bar"></div></div>
+      </div>
+      <div class="stat">
+        <div class="stat-label" data-icon="pulse">平均单步奖励</div>
+        <strong id="mean"></strong><span class="delta" id="mean-delta"></span>
+        <canvas class="spark" id="mean-spark" aria-hidden="true"></canvas>
+      </div>
+      <div class="stat">
+        <div class="stat-label" data-icon="trend">平均回合回报</div>
+        <strong id="episode"></strong><span class="delta" id="episode-delta"></span>
+        <canvas class="spark" id="episode-spark" aria-hidden="true"></canvas>
+      </div>
+      <div class="stat">
+        <div class="stat-label" data-icon="flag">已结束回合</div>
+        <strong id="completed"></strong><span id="outcomes"></span>
+        <div id="donut" role="img"></div>
+      </div>
+    </section>
+
+    <div class="two-up workspace">
+      <section class="panel scenes-panel" id="scenes" aria-labelledby="scene-heading">
+        <div class="panel-head">
+          <h2 id="scene-heading" data-icon="layers">仿真视图</h2>
+          <span class="caption" id="scene-caption"></span>
+          <div class="view-tools">
+            <div class="segments" id="view-modes" role="group" aria-label="分屏模式">
+              <button data-size="1" data-icon="single" aria-pressed="true" aria-label="单环境" title="单环境"></button>
+              <button data-size="4" data-icon="grid" aria-pressed="false" aria-label="4 个环境" title="4 个环境"></button>
+              <button data-size="16" data-icon="dense" aria-pressed="false" aria-label="16 个环境" title="16 个环境"></button>
+              <button data-size="100" aria-pressed="false" title="显示全部样本">全部</button>
+            </div>
+            <button class="icon-btn" id="expand" data-icon="expand" aria-label="放大仿真视图" title="放大仿真视图"></button>
+          </div>
+        </div>
+        <div id="scene-grid" class="scene-grid"></div>
+        <div id="timeline" hidden>
+          <label for="playhead">快照回看</label>
+          <input id="playhead" type="range" min="0" value="0" aria-label="浏览已接收的快照">
+          <output id="frame-step" for="playhead"></output>
+        </div>
+        <div class="scene-footer">
+          <div class="pager">
+            <button id="prev" class="square" data-icon="left" aria-label="上一页"></button>
+            <select id="env-select" aria-label="定位环境"></select>
+            <button id="next" class="square" data-icon="right" aria-label="下一页"></button>
+            <span id="page-position"></span>
+          </div>
+          <div class="legend">
+            <button id="trail" aria-pressed="true" title="显示或隐藏采样轨迹"><i></i>采样轨迹</button>
+            <button id="reference" aria-pressed="true" title="显示或隐藏参考线"><i></i>参考轨迹</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel inspector-panel" aria-labelledby="inspect-heading">
+        <div class="panel-head">
+          <h2 id="inspect-heading" data-icon="pulse">环境遥测</h2>
+          <span class="id-tag" id="inspect-id"></span>
+          <span id="env-status"></span>
+        </div>
+        <div id="inspector"></div>
+      </section>
+    </div>
+
+    <div class="two-up analytics" id="returns">
+      <section class="panel chart-panel" aria-labelledby="chart-heading">
+        <div class="panel-head">
+          <h2 id="chart-heading" data-icon="trend">训练曲线</h2>
+          <div id="chart-controls" class="segments" aria-label="曲线指标"></div>
+          <select id="window" aria-label="曲线范围"><option value="300">全部窗口</option><option value="100">最近 100 窗口</option><option value="30">最近 30 窗口</option></select>
+        </div>
+        <div class="plot">
+          <canvas id="return-plot" tabindex="0" role="img" aria-label="训练回报曲线，左右键查看采样点"></canvas>
+          <div id="tooltip" hidden></div>
+        </div>
+        <div class="chart-footer">
+          <span id="chart-caption"></span>
+          <label><input id="smooth" type="checkbox" checked> 平滑曲线</label>
+        </div>
+      </section>
+      <section class="panel reward-panel" aria-labelledby="reward-heading">
+        <div class="panel-head">
+          <h2 id="reward-heading" data-icon="breakdown">奖励构成</h2>
+          <select id="reward-scope" aria-label="奖励统计范围"><option value="selected">当前环境</option><option value="sample">采样均值</option></select>
+        </div>
+        <div id="breakdown"></div>
+      </section>
+    </div>
+
+    <section class="panel records-panel" id="records" aria-labelledby="records-heading">
+      <div class="panel-head">
+        <h2 id="records-heading" data-icon="table">采样记录</h2>
+        <span class="caption" id="record-count"></span>
+        <div class="record-controls">
+          <select id="record-env" aria-label="记录环境"><option value="">全部环境</option></select>
+          <select id="outcome-filter" aria-label="筛选状态"><option value="">全部状态</option><option value="terminal">仅终止帧</option><option value="1">任务失败</option><option value="2">达到时限</option><option value="3">任务成功</option></select>
+          <button class="btn" id="export" data-icon="download">导出 CSV</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>全局步</th><th>环境</th><th>车速 m/s</th><th>侧偏角 rad</th><th>前轴转角 rad</th><th>名义附着 D</th><th>单步奖励</th><th>累计回报</th><th>状态</th></tr></thead>
+          <tbody id="record-body"></tbody>
+        </table>
+      </div>
+      <div class="records-footer"><span>浏览器缓存最近 6,000 条采样记录</span>
+        <div class="pager"><button id="records-prev" class="square" data-icon="left" aria-label="记录上一页"></button><span id="records-page"></span><button id="records-next" class="square" data-icon="right" aria-label="记录下一页"></button></div>
+      </div>
+    </section>
+    <section class="panel architecture-panel" id="architecture" aria-labelledby="architecture-heading">
+      <div class="panel-head">
+        <h2 id="architecture-heading" data-icon="settings">运行配置</h2><span id="architecture-subtitle" class="caption"></span>
+      </div>
+      <div id="pipeline" class="pipeline"></div>
+      <div id="run-settings" class="run-settings"></div>
+      <div id="hyperparameters" class="hyperparameters"></div>
+    </section>
+  </main>
+  <div id="toast" role="status" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

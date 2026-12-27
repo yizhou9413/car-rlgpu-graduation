@@ -1,3 +1,7 @@
+# SI units. For 14-DOF vehicles, axle pairs are [front, rear] per wheel.
+# The first two presets only support the planar model.
+# The 14-DOF model uses rF for all four wheels. rR is retained for reference.
+# Coupling pairs are [B_xa, C_xa] and [B_yk, C_yk], respectively.
 racecar:
   parameters:
     lF: 0.19
@@ -39,10 +43,31 @@ xcar:
     C: 1.8
     D: 0.35
     E: 1.
-    Iw: 0.0024
   chassis:
+    front_track: 0.26
+    rear_track: 0.26
+    roll_height: 0.1
+    pitch_height: 0.1
     wheel_inertia: 0.0024
-  # Initial limits for the scale model. The chassis uses ChassisParams defaults.
+    roll_inertia: 0.035
+    pitch_inertia: 0.05
+    unsprung_mass: [0.20, 0.20]
+    spring_rate: [260.0, 260.0]
+    damper_rate: [5.0, 5.0]
+    tyre_vertical_rate: [1800.0, 1800.0]
+    tyre_vertical_damping: [2.0, 2.0]
+    anti_roll_rate: [2.0, 2.0]
+    slip_speed: 0.5
+    lateral_slip_speed: 1.0
+    lateral_tyre: null  # radial combined slip. Other vehicles supply [By, Cy, Ey].
+    longitudinal_coupling: [12.0, 1.0]
+    lateral_coupling: [10.0, 1.0]
+    load_sensitivity: 0.15
+    air_density: 1.225
+    drag_area: 0.0
+    rolling_resistance: 0.0
+    rolling_speed: 0.5  # rad/s, rolling torque smoothing
+  # Initial limits for the scale model.
   actuators: {max_steer: 0.46, max_torque: 0.25, max_f_act: 8.0}
 
 # Full-size presets from canshu. m is sprung mass plus all four unsprung masses.
@@ -83,8 +108,10 @@ compact_ev:
     longitudinal_coupling: [11.5, 1.0]
     lateral_coupling: [9.5, 1.0]
     load_sensitivity: 0.14
+    air_density: 1.225
     drag_area: 0.62
     rolling_resistance: 0.011
+    rolling_speed: 0.5
   actuators: {max_steer: 0.4333333333, max_torque: 600.0, max_f_act: 2500.0}
 
 sport_sedan_ev:
@@ -122,8 +149,10 @@ sport_sedan_ev:
     longitudinal_coupling: [12.5, 1.0]
     lateral_coupling: [10.5, 1.0]
     load_sensitivity: 0.16
+    air_density: 1.225
     drag_area: 0.54
     rolling_resistance: 0.012
+    rolling_speed: 0.5
   actuators: {max_steer: 0.4285714286, max_torque: 1000.0, max_f_act: 4000.0}
 
 track_supercar_ev:
@@ -161,8 +190,10 @@ track_supercar_ev:
     longitudinal_coupling: [13.5, 1.0]
     lateral_coupling: [11.5, 1.0]
     load_sensitivity: 0.20
+    air_density: 1.225
     drag_area: 0.68
     rolling_resistance: 0.014
+    rolling_speed: 0.5
   actuators: {max_steer: 0.4, max_torque: 1600.0, max_f_act: 6000.0}
 
 luxury_suv_ev:
@@ -200,8 +231,10 @@ luxury_suv_ev:
     longitudinal_coupling: [11.5, 1.0]
     lateral_coupling: [9.8, 1.0]
     load_sensitivity: 0.16
+    air_density: 1.225
     drag_area: 0.92
     rolling_resistance: 0.013
+    rolling_speed: 0.5
   actuators: {max_steer: 0.4121212121, max_torque: 1200.0, max_f_act: 5500.0}
 
 loaded_van_ev:
@@ -239,6 +272,8 @@ loaded_van_ev:
     longitudinal_coupling: [11.0, 1.0]
     lateral_coupling: [9.0, 1.0]
     load_sensitivity: 0.18
+    air_density: 1.225
     drag_area: 1.35
     rolling_resistance: 0.015
+    rolling_speed: 0.5
   actuators: {max_steer: 0.4166666667, max_torque: 1400.0, max_f_act: 6500.0}

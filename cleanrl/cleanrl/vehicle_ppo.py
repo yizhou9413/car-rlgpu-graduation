@@ -25,7 +25,7 @@ import math
 import pickle
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from typing import Optional
 
 import torch
 from torch import nn
@@ -35,7 +35,7 @@ from torch.nn import functional as F
 from .vehicle_checkpoint import env_metadata, save_checkpoint
 
 
-CHECKPOINT_FORMAT = "cleanrl_fixed_circle_ppo"
+CHECKPOINT_FORMAT = "cleanrl_vehicle_ppo"
 CHECKPOINT_VERSION = 1
 
 
@@ -55,25 +55,34 @@ def make_mlp(input_size, output_size, hidden_sizes, output_gain):
 
 
 class Agent(nn.Module):
-    def __init__(self, obs_size, action_size, hidden_size):
+    def __init__(self, obs_size, action_size, hidden_size, action_mask=None):
         super().__init__()
         hidden_sizes = (4 * hidden_size, 2 * hidden_size, hidden_size)
         self.critic = make_mlp(obs_size, 1, hidden_sizes, output_gain=1.0)
         self.actor_mean = make_mlp(obs_size, action_size, hidden_sizes, output_gain=0.01)
         self.actor_logstd = nn.Parameter(torch.zeros(action_size))
+        self.register_buffer("action_mask", action_mask, persistent=False)
 
     def value(self, observation):
         return self.critic(observation).squeeze(-1)
 
-    def get_action_and_value(self, observation, latent_action=None):
-        mean = self.actor_mean(observation)
-        distribution = Normal(mean, self.actor_logstd.exp(), validate_args=False)
+    def distribution(self, observation):
+        return Normal(self.actor_mean(observation), self.actor_logstd.exp(), validate_args=False)
+
+    def get_action_and_value(self, observation, latent_action=None, *, step_mask=None):
+        mask = self.action_mask if step_mask is None else step_mask
+        distribution = self.distribution(observation)
         if latent_action is None:
             latent_action = distribution.sample()
+            if mask is not None:
+                latent_action = latent_action.masked_fill(~mask, 0)
         # Store Gaussian samples so PPO can score even a numerically saturated tanh.
         log_jacobian = 2.0 * (math.log(2.0) - latent_action - F.softplus(-2.0 * latent_action))
-        log_prob = (distribution.log_prob(latent_action) - log_jacobian).sum(-1)
-        return latent_action, log_prob, self.value(observation)
+        log_prob = distribution.log_prob(latent_action) - log_jacobian
+        if mask is not None:
+            # Exclude unused adversary dimensions from the PPO likelihood ratio.
+            log_prob = log_prob.masked_fill(~mask, 0)
+        return latent_action, log_prob.sum(-1), self.value(observation)
 
 
 @dataclass
@@ -86,6 +95,7 @@ class Rollout:
     next_values: torch.Tensor
     dones: torch.Tensor
     time_outs: torch.Tensor
+    step_masks: Optional[torch.Tensor] = None
 
     @classmethod
     def allocate(cls, horizon, observation, action_size):
@@ -115,21 +125,34 @@ def compute_advantages(rewards, values, next_values, dones, time_outs, gamma, ga
 
 
 @torch.no_grad()
-def collect_rollout(agent, env, rollout, observation, episode_returns, episode_lengths):
+def collect_rollout(agent, env, rollout, observation, episode_returns, episode_lengths,
+                    *, opponent=None, train_adversary=False):
     completed_returns = observation.new_zeros(())
     completed_lengths = observation.new_zeros(())
     completed_count = observation.new_zeros(())
     for step in range(rollout.rewards.shape[0]):
         rollout.observations[step] = observation
-        latent_action, log_prob, value = agent.get_action_and_value(observation)
+        step_mask = env.adversary.step_mask if train_adversary else None
+        if step_mask is not None:
+            # Save which rows chose the episode-constant parameters before env.step consumes them.
+            if rollout.step_masks is None:
+                rollout.step_masks = torch.empty_like(rollout.latent_actions, dtype=torch.bool)
+            rollout.step_masks[step] = step_mask
+        latent_action, log_prob, value = agent.get_action_and_value(observation, step_mask=step_mask)
         rollout.latent_actions[step] = latent_action
         rollout.log_probs[step] = log_prob
         rollout.values[step] = value
 
-        physical_action = latent_action.tanh() * env.action_scale
-        final_obs, reward, done, info = env.step(physical_action, auto_reset=False)
+        protagonist = latent_action.tanh()
+        step_options = {}
+        if opponent is not None:
+            adversary = opponent.distribution(observation).sample().tanh()
+            if train_adversary:
+                protagonist, adversary = adversary, protagonist
+            step_options["adversary_action"] = adversary
+        final_obs, reward, done, info = env.step(protagonist * env.action_scale, auto_reset=False, **step_options)
         done = done.bool()
-        rollout.rewards[step] = reward
+        rollout.rewards[step] = -reward if train_adversary else reward
         rollout.dones[step] = done
         rollout.time_outs[step] = info["time_outs"]
         rollout.next_values[step] = agent.value(final_obs)
@@ -159,6 +182,7 @@ def update_policy(agent, optimizer, rollout, args, config):
     observations = rollout.observations.flatten(0, 1)
     latent_actions = rollout.latent_actions.flatten(0, 1)
     old_log_probs = rollout.log_probs.flatten()
+    step_masks = rollout.step_masks.flatten(0, 1) if rollout.step_masks is not None else None
     batch_size = observations.shape[0]
     clip = config["e_clip"]
     totals = observations.new_zeros(3)
@@ -166,7 +190,10 @@ def update_policy(agent, optimizer, rollout, args, config):
     for _ in range(args.mini_epochs):
         indices = torch.randperm(batch_size, device=observations.device)
         for minibatch in indices.split(args.num_parallel):
-            _, log_prob, value = agent.get_action_and_value(observations[minibatch], latent_actions[minibatch])
+            _, log_prob, value = agent.get_action_and_value(
+                observations[minibatch], latent_actions[minibatch],
+                step_mask=step_masks[minibatch] if step_masks is not None else None,
+            )
             log_ratio = log_prob - old_log_probs[minibatch]
             ratio = log_ratio.exp()
             pg_loss = -torch.minimum(
@@ -191,11 +218,7 @@ def update_policy(agent, optimizer, rollout, args, config):
     return totals / updates
 
 
-def checkpoint_dir(args):
-    return Path("runs") / f"{args.env}_{args.exp_name}" / "cleanrl_14dof" / args.car_preset
-
-
-def train(args, env, config):
+def train(args, env, config, directory):
     from torch.utils.tensorboard import SummaryWriter
 
     observation = env.reset()
@@ -205,8 +228,8 @@ def train(args, env, config):
     episode_returns = observation.new_zeros(env.n)
     episode_lengths = observation.new_zeros(env.n)
     metadata = env_metadata(args, env)
-    directory = checkpoint_dir(args)
-    latest = directory / "latest.pt"
+    checkpoints = directory / "checkpoints"
+    latest = checkpoints / "latest.pt"
     start = time.perf_counter()
 
     with SummaryWriter(log_dir=str(directory)) as writer:
@@ -253,7 +276,7 @@ def train(args, env, config):
                     "hidden_size": args.mlp_size_last,
                     "agent": agent.state_dict(),
                 }
-                save_checkpoint(directory / f"epoch_{epoch}.pt", payload)
+                save_checkpoint(checkpoints / f"epoch_{epoch}.pt", payload)
                 save_checkpoint(latest, payload)
             if finished:
                 break
@@ -261,16 +284,15 @@ def train(args, env, config):
 
 
 @torch.no_grad()
-def evaluate(args, env):
-    filename = "latest.pt" if args.epoch_index == -1 else f"epoch_{args.epoch_index}.pt"
-    path = args.checkpoint or (checkpoint_dir(args) / filename)
+def evaluate(args, env, directory):
+    path = args.checkpoint
     try:
         checkpoint = torch.load(path, map_location=env.device, weights_only=True)
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"14DOF PPO checkpoint not found: {path}") from exc
     except (pickle.UnpicklingError, RuntimeError, EOFError) as exc:
         raise ValueError(f"Could not load 14DOF PPO checkpoint {path}: {exc}") from exc
-    if (not isinstance(checkpoint, dict) or checkpoint.get("format") != CHECKPOINT_FORMAT
+    if (not isinstance(checkpoint, dict) or checkpoint.get("format") not in (CHECKPOINT_FORMAT, "cleanrl_fixed_circle_ppo")
             or checkpoint.get("version") != CHECKPOINT_VERSION):
         raise ValueError(f"{path} is incompatible with 14DOF PPO checkpoint format v{CHECKPOINT_VERSION}")
     metadata = checkpoint.get("metadata")
@@ -301,5 +323,5 @@ def evaluate(args, env):
         env.render()
         if done.item():
             break
-    pth_path, csv_path = env.save_rollout(output_dir=args.output_dir)
+    pth_path, csv_path = env.save_rollout(output_dir=directory)
     print(f"Saved 14DOF rollout from {path} ({step} steps) to {pth_path} and {csv_path}")

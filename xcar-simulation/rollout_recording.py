@@ -51,13 +51,20 @@ class RolloutRecorder:
     def clear(self):
         self.steps = []
         self.frames = []
+        self.extra_columns = {}
 
-    def append(self, state, action, diagnostics, observation, *, step):
+    def append(self, state, action, diagnostics, observation, *, step, extra=None):
         expected_sizes = (len(STATE_COLUMNS), len(ACTION_COLUMNS), len(DIAGNOSTIC_COLUMNS))
         actual_sizes = tuple(tensor.numel() for tensor in (state, action, diagnostics))
         if actual_sizes != expected_sizes:
             raise ValueError(f"Expected rollout widths {expected_sizes}, got {actual_sizes}")
-        frame = tuple(tensor.detach().to(device="cpu", copy=True) for tensor in (state, action, diagnostics, observation))
+        extra = extra or {}
+        columns = {name: labels for name, (labels, _) in extra.items()}
+        if self.frames and self.extra_columns != columns:
+            raise ValueError("Rollout signals must be consistent across steps")
+        self.extra_columns = columns
+        signals = (state, action, diagnostics, observation, *(values[0] for _, values in extra.values()))
+        frame = tuple(tensor.detach().to(device="cpu", copy=True) for tensor in signals)
         self.frames.append(frame)
         self.steps.append(step)
 
@@ -66,7 +73,7 @@ class RolloutRecorder:
         if not self.frames:
             raise ValueError("Cannot save an empty rollout. Record at least one step first.")
 
-        states, actions, diagnostics, observations = (torch.stack(series) for series in zip(*self.frames))
+        states, actions, diagnostics, observations, *extra = (torch.stack(series) for series in zip(*self.frames))
         steps = torch.tensor(self.steps, dtype=torch.int64)
         time_s = steps.to(torch.float64) * self.metadata["dt_s"]
         columns = {
@@ -74,6 +81,7 @@ class RolloutRecorder:
             "action": ACTION_COLUMNS,
             "diagnostics": DIAGNOSTIC_COLUMNS,
             "observation": tuple(f"obs_{index}" for index in range(observations.shape[1])),
+            **self.extra_columns,
         }
         data = {
             "format_version": 1,
@@ -85,6 +93,7 @@ class RolloutRecorder:
             "action": actions,
             "diagnostics": diagnostics,
             "observation": observations,
+            **dict(zip(self.extra_columns, extra)),
         }
 
         directory = Path(output_dir)
@@ -96,9 +105,8 @@ class RolloutRecorder:
             torch.save(data, temp_pth)
             with temp_csv.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.writer(stream)
-                writer.writerow(("step", "time_s", *columns["state"], *columns["action"],
-                                 *columns["diagnostics"], *columns["observation"]))
-                values = torch.cat((states, actions, diagnostics, observations), dim=1).tolist()
+                writer.writerow(("step", "time_s", *(name for labels in columns.values() for name in labels)))
+                values = torch.cat([data[group] for group in columns], dim=1).tolist()
                 writer.writerows((step, t, *row) for step, t, row in zip(self.steps, time_s.tolist(), values))
             temp_pth.replace(pth_path)
             temp_csv.replace(csv_path)

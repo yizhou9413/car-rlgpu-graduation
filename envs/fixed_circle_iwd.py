@@ -5,6 +5,8 @@ import sys
 import numpy as np
 import torch
 
+from .rewards import combine_rewards, control_rewards, reward_signals, ride_rewards
+
 file_path = os.path.dirname(__file__)
 sys.path.append(os.path.join(file_path, "../xcar-simulation"))
 from gpu_vectorized_car_env import GPUVectorizedCarEnv
@@ -16,6 +18,13 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
     The 14-DOF observation contains six circle and drift features, the most
     recent nine actuator commands, 18 chassis and wheel states, and a failure flag.
     """
+
+    reward_on_eval = True
+    target_sideslip = -1.0
+    moving_threshold = 0.2  # fraction of speed_scale
+    radius_error_limit = 0.5  # fraction of the reference radius
+    direction_error_limit = 0.7  # rad
+    failure_cost = 50.
 
     def __init__(self, preset_name, n, device, vehicle_model="14dof", **kwargs):
         drivetrain = "iwd" if vehicle_model == "14dof" else "2iwd"
@@ -40,6 +49,7 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
             self.num_states = 7 + self.num_actions + (self.dynamics_state_dim - 6)
         else:
             self.radius = 1.0
+            self.speed_scale = 1.0
             self.num_states = 10
             self.action_space = self.box_class(
                 low=np.array([-0.46, 1.0, 1.0], dtype=space_dtype),
@@ -63,12 +73,17 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
         beta = self.es[:, 7]
         v = self.es[:, 6]
         vfx = self.es[:, 8:10].mean(1)
+        # Keep the sign of progress even when the policy sees a masked direction.
+        self.tangential_speed = v * dir_diff.cos() / self.speed_scale
         if self.is_14dof:
             # Velocity direction is unreliable while the vehicle is nearly stationary.
-            moving = v >= 0.2 * self.speed_scale
+            moving = v >= self.moving_threshold * self.speed_scale
             dir_diff = torch.where(moving, dir_diff, 0.0)
             beta = torch.where(moving, beta, 0.0)
-        failed = (dir_diff.abs() > 0.7) | ((center_dist - self.radius).abs() > 0.5 * self.radius)
+        failed = (
+            (dir_diff.abs() > self.direction_error_limit)
+            | ((center_dist - self.radius).abs() > self.radius_error_limit * self.radius)
+        )
         timed_out = self.step_count >= self.max_steps
 
         if self.is_14dof:
@@ -85,13 +100,14 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
             failed |= ~finite
             timed_out &= ~failed
             self.is_done = failed.to(torch.uint8) + 2 * timed_out.to(torch.uint8)
-            observation = torch.nan_to_num(observation, nan=0.0, posinf=0.0, neginf=0.0)
         else:
-            timed_out &= torch.bernoulli(0.002 * torch.ones_like(self.step_count)).bool()
+            failed |= ~torch.isfinite(self.s).all(1) | ~torch.isfinite(self.es).all(1)
+            timed_out &= ~failed & torch.bernoulli(0.002 * torch.ones_like(self.step_count)).bool()
             self.is_done = self.is_done.masked_fill(failed, 1).masked_fill(timed_out, 2)
             task_features = torch.stack((center_dist, dir_diff, r, beta, v, vfx), dim=1)
             observation = torch.cat((task_features, self.u), dim=1)
 
+        observation = torch.nan_to_num(observation, nan=0.0, posinf=0.0, neginf=0.0)
         observation = torch.cat((observation, failed[:, None].to(observation.dtype)), dim=1)
         self.recent_obs = [observation, self.recent_obs[0]]
         return observation
@@ -103,7 +119,6 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
             (1, 2, 1, 2, 4, 4, 4), dim=1
         )
         wheel_radius = self.p_body[:, 7:8]
-        wheel_radius = torch.where(wheel_radius > 0, wheel_radius, self.chassis.wheel_radius)
         return torch.cat((
             z / self.vertical_position_scale, attitude / self.attitude_scale,
             z_rate / self.vertical_speed_scale, attitude_rate / self.yaw_rate_scale,
@@ -111,49 +126,67 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
             omega * wheel_radius / self.speed_scale,
         ), dim=1)
 
+    def tracking_rewards(self):
+        radius_ratio, direction, _, _, speed, _ = self.recent_obs[0][:, :6].unbind(1)
+        return {
+            "progress": 0.6 * self.tangential_speed.clamp(-1, 1),
+            "radius": -((radius_ratio - 1.) / self.radius_error_limit).square(),
+            "direction": -0.75 * (direction / self.direction_error_limit).square(),
+            "low_speed": -0.2 * (1. - speed).relu().square(),
+        }
+
+    def drift_rewards(self):
+        _, _, yaw_rate, beta, _, vfx = self.recent_obs[0][:, :6].unbind(1)
+        error = beta - self.target_sideslip
+        error = torch.atan2(error.sin(), error.cos())
+        # A masked sideslip measurement must never earn a drift bonus.
+        forward = ((self.tangential_speed - self.moving_threshold) / (1. - self.moving_threshold)).clamp(0, 1)
+        # Steady drift requires r = v_t / R. The two normalized quantities coincide.
+        rate_error = yaw_rate - self.tangential_speed
+        if self.is_14dof:
+            front_slip = self.es[:, 16:18].clamp(-5, 5).square().mean(1)
+        else:
+            # The planar front command is a tread speed, not a torque.
+            front_slip = (vfx - self.u[:, 1]).square()
+        return {
+            "sideslip": 1.4 * forward * torch.exp(-0.5 * (error / 0.5).square()),
+            "yaw_rate": -0.25 * rate_error.clamp(-3, 3).square(),
+            "front_slip": -0.10 * front_slip,
+        }
+
     def reward(self):
         obs, last_obs = self.recent_obs
-        center_dist, dir_diff, _, beta, speed, vfx = obs[:, :6].unbind(1)
-        failed = obs[:, -1]
-        actions = obs[:, 6:6 + self.num_actions]
-        action_change = actions - last_obs[:, 6:6 + self.num_actions]
-
+        commands = slice(6, 6 + self.num_actions)
         if self.is_14dof:
-            radius_error = (center_dist - 1.0).clamp(-10.0, 10.0)
-            smoothness = (
-                action_change[:, 0].square()
-                + action_change[:, 1:5].square().mean(1)
-                + action_change[:, 5:9].square().mean(1)
-            )
-            front_slip = torch.nan_to_num(self.es[:, 16:18]).clamp(-5.0, 5.0)
-            slip_cost = front_slip.square().mean(1)
-            gravity = self.p_body[:, 4]
-            heave_accel = torch.nan_to_num(self.es[:, 59] / gravity).clamp(-5.0, 5.0)
-            chassis_obs = obs[:, 6 + self.num_actions:-1]
-            attitude = chassis_obs[:, 1:3].clamp(-5.0, 5.0)
-            comfort_cost = heave_accel.square() + attitude.square().mean(1)
-            suspension_effort = actions[:, 5:9].square().mean(1)
+            control = control_rewards(obs[:, commands], last_obs[:, commands])
+            ride = ride_rewards(self.s, self.es, self.p_body[:, 4])
         else:
-            radius_error = center_dist - self.radius
-            smoothness = action_change[:, 0].square() + 0.01 * action_change[:, 1:].square().sum(1)
-            slip_cost = (vfx - actions[:, 1]).square()
-            comfort_cost = 0.0
-            suspension_effort = 0.0
-
-        low_speed = 0.5 - speed.clamp(0.0, 0.5)
-        return (
-            2.0 - 1.4 * (beta + 1.0).square() - 2.5 * radius_error.square() - 0.6 * dir_diff.square()
-            - 0.02 * smoothness - 0.1 * low_speed - 0.1 * slip_cost - 50.0 * failed
-            - 0.005 * comfort_cost - 0.01 * suspension_effort
+            change = (obs[:, commands] - last_obs[:, commands]).square()
+            control = {
+                "steer_change": -0.02 * change[:, 0],
+                "wheel_speed_change": -0.0002 * change[:, 1:].sum(1),
+            }
+            ride = {}
+        total, self.reward_components = combine_rewards(
+            self.is_done == 1, self.failure_cost,
+            tracking=self.tracking_rewards(), drift=self.drift_rewards(), ride=ride, control=control,
         )
+        return total
 
     def done(self):
         return self.is_done
 
     def info(self):
-        return {"time_outs": self.is_done == 2}
+        return {
+            "time_outs": self.is_done == 2,
+            **{f"reward_{key}": value for key, value in self.reward_components.items()},
+        }
+
+    def rollout_signals(self):
+        return {**super().rollout_signals(), "rewards": reward_signals(self)}
 
     def reset(self):
+        self.reward_components = {}
         self.recent_obs = [None, None]
         self.is_done = torch.zeros_like(self.is_done)
         obs = super().reset()
@@ -178,7 +211,7 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
             # Moving starts point along the path with the drift angle in body yaw.
             direction = 0.1 * torch.randn_like(x)
             moving = torch.rand_like(x) < 0.2
-            beta = (-1.0 + 0.2 * torch.randn_like(x)) * moving
+            beta = (self.target_sideslip + 0.2 * torch.randn_like(x)) * moving
             yaw = direction - beta
             speed = self.speed_scale * (1.0 + torch.rand_like(x)) * moving
             yaw_rate = speed / self.radius
@@ -201,15 +234,16 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
         self.step_count[done] = 0
         self.u = self.u.masked_fill(done[:, None], 0)
         self.is_done = torch.zeros_like(self.is_done)
-        if not self.is_14dof:
-            self.s[done] = self._sample_planar_state(count)
-            return None
-
-        self.randomize(done)
+        if self.is_14dof:
+            self.randomize(done)
+        if self.adversary is not None:
+            self.adversary.reset(done)
         if self.disturbance is not None:
             self.disturbance[done] = 0
         self.s = self.s.clone()
-        self.s[done] = self._reset_14dof_state(count, env_mask=done)
+        self.s[done] = (
+            self._reset_14dof_state(count, env_mask=done) if self.is_14dof else self._sample_planar_state(count)
+        )
         self.dynamics = self.make_dynamics()
         reset_es = self.dynamics.compute_extended_state(self.s)
         self.es = torch.where(done[:, None], reset_es, self.es)
@@ -218,7 +252,7 @@ class FixedCircleIWDEnv(GPUVectorizedCarEnv):
         reset_obs = self.obs()
         self.recent_obs[1] = torch.where(done[:, None], reset_obs, previous_obs)
         self.current_obs = reset_obs
-        return reset_obs
+        return reset_obs if self.is_14dof else None
 
     def step(self, action, *, auto_reset=True, **kwargs):
         if auto_reset:

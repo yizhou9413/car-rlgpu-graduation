@@ -6,7 +6,6 @@
 import math
 import pickle
 from copy import deepcopy
-from pathlib import Path
 from typing import NamedTuple
 
 import torch
@@ -19,13 +18,6 @@ from .vehicle_checkpoint import env_metadata, save_checkpoint
 
 CHECKPOINT_FORMAT = "cleanrl_14dof_offpolicy"
 CHECKPOINT_VERSION = 1
-TAU = 0.005
-TD3_POLICY_DELAY = 2
-TD3_POLICY_NOISE = 0.2
-TD3_NOISE_CLIP = 0.5
-TD3_EXPLORATION_NOISE = 0.1
-SAC_LOG_STD_MIN = -5.0
-SAC_LOG_STD_MAX = 2.0
 
 
 class Transitions(NamedTuple):
@@ -84,9 +76,9 @@ class SACActor(nn.Module):
         mean, _ = self.network(observation).chunk(2, dim=-1)
         return mean.tanh()
 
-    def sample(self, observation):
+    def sample(self, observation, log_std_min, log_std_max):
         mean, log_std = self.network(observation).chunk(2, dim=-1)
-        log_std = SAC_LOG_STD_MIN + (SAC_LOG_STD_MAX - SAC_LOG_STD_MIN) * (log_std.tanh() + 1) / 2
+        log_std = log_std_min + (log_std_max - log_std_min) * (log_std.tanh() + 1) / 2
         normal = Normal(mean, log_std.exp(), validate_args=False)
         latent = normal.rsample()
         # Stable log-Jacobian for tanh, including near saturated actions.
@@ -119,14 +111,26 @@ def optimize(optimizer, loss):
 
 
 @torch.no_grad()
-def update_target(target, online):
+def update_target(target, online, tau):
     for target_param, online_param in zip(target.parameters(), online.parameters()):
-        target_param.lerp_(online_param, TAU)
+        target_param.lerp_(online_param, tau)
 
 
 class Agent:
-    def __init__(self, algorithm, observation_size, action_size, hidden_size, device, learning_rate):
+    def __init__(self, algorithm, observation_size, action_size, hidden_size, device, config):
         self.is_sac = algorithm == "sac"
+        self.config = config
+        learning_rate = config["learning_rate"]
+        if not math.isfinite(learning_rate) or learning_rate <= 0 or not 0 < config["tau"] <= 1:
+            raise ValueError("Off-policy learning_rate must be positive and finite, and tau must be in (0, 1]")
+        if self.is_sac:
+            self.log_std_bounds = config["log_std_min"], config["log_std_max"]
+            if not self.log_std_bounds[0] < self.log_std_bounds[1] or config["initial_alpha"] <= 0:
+                raise ValueError("SAC requires log_std_min < log_std_max and positive initial_alpha")
+        elif config["policy_delay"] < 1 or min(
+            config["policy_noise"], config["noise_clip"], config["exploration_noise"],
+        ) < 0:
+            raise ValueError("TD3 requires positive policy_delay and nonnegative noise settings")
         self.actor = make_actor(algorithm, observation_size, action_size, hidden_size).to(device)
         self.critics = TwinCritics(observation_size, action_size, hidden_size).to(device)
         self.target_critics = deepcopy(self.critics).requires_grad_(False)
@@ -135,26 +139,27 @@ class Agent:
         self.updates = 0
         if self.is_sac:
             self.target_entropy = -action_size
-            self.log_alpha = nn.Parameter(torch.zeros((), device=device))
+            self.log_alpha = nn.Parameter(torch.tensor(math.log(config["initial_alpha"]), device=device))
             self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=learning_rate)
         else:
             self.target_actor = deepcopy(self.actor).requires_grad_(False)
 
     def explore(self, observation):
         if self.is_sac:
-            return self.actor.sample(observation)[0]
+            return self.actor.sample(observation, *self.log_std_bounds)[0]
         action = self.actor(observation)
-        return (action + TD3_EXPLORATION_NOISE * torch.randn_like(action)).clamp(-1, 1)
+        return (action + self.config["exploration_noise"] * torch.randn_like(action)).clamp(-1, 1)
 
     @torch.no_grad()
     def next_value(self, observation):
         if self.is_sac:
-            action, log_prob = self.actor.sample(observation)
+            action, log_prob = self.actor.sample(observation, *self.log_std_bounds)
             q1, q2 = self.target_critics(observation, action)
             return torch.minimum(q1, q2) - self.log_alpha.exp() * log_prob
 
         action = self.target_actor(observation)
-        noise = (TD3_POLICY_NOISE * torch.randn_like(action)).clamp(-TD3_NOISE_CLIP, TD3_NOISE_CLIP)
+        noise_clip = self.config["noise_clip"]
+        noise = (self.config["policy_noise"] * torch.randn_like(action)).clamp(-noise_clip, noise_clip)
         q1, q2 = self.target_critics(observation, (action + noise).clamp(-1, 1))
         return torch.minimum(q1, q2)
 
@@ -167,16 +172,16 @@ class Agent:
         optimize(self.critic_optimizer, critic_loss)
         self.updates += 1
 
-        if self.is_sac or self.updates % TD3_POLICY_DELAY == 0:
+        if self.is_sac or self.updates % self.config["policy_delay"] == 0:
             self.critics.requires_grad_(False)
             self.update_actor(batch.observations)
             self.critics.requires_grad_(True)
-            update_target(self.target_critics, self.critics)
+            update_target(self.target_critics, self.critics, self.config["tau"])
         return critic_loss.detach()
 
     def update_actor(self, observation):
         if self.is_sac:
-            action, log_prob = self.actor.sample(observation)
+            action, log_prob = self.actor.sample(observation, *self.log_std_bounds)
             q1, q2 = self.critics(observation, action)
             actor_loss = (self.log_alpha.detach().exp() * log_prob - torch.minimum(q1, q2)).mean()
             optimize(self.actor_optimizer, actor_loss)
@@ -185,13 +190,7 @@ class Agent:
         else:
             inputs = torch.cat((observation, self.actor(observation)), dim=-1)
             optimize(self.actor_optimizer, -self.critics.q1(inputs).mean())
-            update_target(self.target_actor, self.actor)
-
-
-def checkpoint_dir(args):
-    if args.algorithm not in ("sac", "td3"):
-        raise ValueError(f"Unsupported off-policy algorithm {args.algorithm!r}")
-    return Path("runs") / f"{args.env}_{args.exp_name}" / "cleanrl_14dof" / args.car_preset / args.algorithm
+            update_target(self.target_actor, self.actor, self.config["tau"])
 
 
 @torch.no_grad()
@@ -209,18 +208,18 @@ def collect_step(env, replay, agent, observation, warmup):
     return env.reset_done_envs().float(), reward, done
 
 
-def train(args, env, config):
+def train(args, env, config, directory):
     if args.buffer_size <= 0 or args.batch_size <= 0 or args.learning_starts < 0:
         raise ValueError("SAC/TD3 require positive buffer and batch sizes and nonnegative learning starts")
-    directory = checkpoint_dir(args)
-    latest = directory / "latest.pt"
+    checkpoints = directory / "checkpoints"
+    latest = checkpoints / "latest.pt"
     metadata = env_metadata(args, env)
     torch.manual_seed(args.seed)
     with torch.no_grad():
         observation = env.reset().float()
 
     hidden_size = 4 * args.mlp_size_last
-    agent = Agent(args.algorithm, env.num_states, env.num_actions, hidden_size, env.device, config["learning_rate"])
+    agent = Agent(args.algorithm, env.num_states, env.num_actions, hidden_size, env.device, config)
     replay = ReplayBuffer(args.buffer_size, env.num_states, env.num_actions, env.device)
     episode_returns = observation.new_zeros(env.n)
     global_step = 0
@@ -263,7 +262,7 @@ def train(args, env, config):
                 "hidden_size": hidden_size,
                 "actor": agent.actor.state_dict(),
             }
-            save_checkpoint(directory / f"epoch_{epoch}.pt", payload)
+            save_checkpoint(checkpoints / f"epoch_{epoch}.pt", payload)
             save_checkpoint(latest, payload)
     print(f"Saved 14DOF {name} checkpoint to {latest}")
 
@@ -304,10 +303,8 @@ def load_actor(args, env, path):
 
 
 @torch.no_grad()
-def evaluate(args, env):
-    directory = checkpoint_dir(args)
-    filename = "latest.pt" if args.epoch_index == -1 else f"epoch_{args.epoch_index}.pt"
-    path = args.checkpoint or (directory / filename)
+def evaluate(args, env, directory):
+    path = args.checkpoint
     actor = load_actor(args, env, path)
     observation = env.reset().float()
     max_steps = args.max_eval_steps if args.max_eval_steps is not None else env.max_steps
@@ -320,5 +317,5 @@ def evaluate(args, env):
         if env.n > 1 and step < max_steps:
             observation = env.reset_done_envs()
         observation = observation.float()
-    pth_path, csv_path = env.save_rollout(output_dir=args.output_dir)
+    pth_path, csv_path = env.save_rollout(output_dir=directory)
     print(f"Saved 14DOF rollout from {path} ({step} steps) to {pth_path} and {csv_path}")

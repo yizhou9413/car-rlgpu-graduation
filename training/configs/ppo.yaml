@@ -1,0 +1,20 @@
+defaults:
+  num_parallel: 1024
+  horizon: 32
+  epochs: 1000
+  mini_epochs: 5
+  mlp_size_last: 64
+  lr_schedule: adaptive
+  gamma: 0.99
+  score_to_win: 20000
+  save_freq: 10
+
+algorithm:
+  learning_rate: 0.0003
+  tau: 0.95
+  normalize_advantage: true
+  e_clip: 0.2
+  clip_value: true
+  critic_coef: 2.0
+  grad_norm: 1.0
+  kl_threshold: 0.008

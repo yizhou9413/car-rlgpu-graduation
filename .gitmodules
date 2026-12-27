@@ -1,3 +1,0 @@
-[submodule "rl_games"]
-	path = rl_games
-	url = https://github.com/yiwenlu66/rl_games.git
