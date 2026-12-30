@@ -10,6 +10,7 @@ import time
 import torch
 
 from .vehicle_checkpoint import env_metadata, save_checkpoint
+from .vehicle_network import checkpoint_network, network_spec
 from .vehicle_ppo import Agent, Rollout, collect_rollout, update_policy
 
 
@@ -21,8 +22,10 @@ def train(args, env, config, directory):
     from torch.utils.tensorboard import SummaryWriter
 
     observation = env.reset()
-    protagonist = Agent(env.num_states, env.num_actions, args.mlp_size_last).to(env.device)
-    adversary = Agent(env.num_states, env.adversary.size, args.mlp_size_last, env.adversary.mask).to(env.device)
+    network = network_spec(env)
+    protagonist = Agent(env.num_states, env.num_actions, args.mlp_size_last, network=network).to(env.device)
+    adversary = Agent(env.num_states, env.adversary.size, args.mlp_size_last,
+                      env.adversary.mask, network=network).to(env.device)
     active = bool(env.adversary.groups)
     phases = [
         ("protagonist", protagonist, adversary if active else None, args.agent_iterations,
@@ -73,6 +76,7 @@ def train(args, env, config, directory):
                     "format": CHECKPOINT_FORMAT,
                     "version": CHECKPOINT_VERSION,
                     "metadata": metadata,
+                    "network": network,
                     "epoch": epoch,
                     "global_step": global_step,
                     "hidden_size": args.mlp_size_last,
@@ -107,8 +111,9 @@ def load_checkpoint(args, env):
 @torch.no_grad()
 def evaluate(args, env, directory, *, checkpoint):
     hidden = checkpoint["hidden_size"]
-    protagonist = Agent(env.num_states, env.num_actions, hidden).to(env.device)
-    adversary = Agent(env.num_states, env.adversary.size, hidden).to(env.device)
+    network = checkpoint_network(env, checkpoint)
+    protagonist = Agent(env.num_states, env.num_actions, hidden, network=network).to(env.device)
+    adversary = Agent(env.num_states, env.adversary.size, hidden, network=network).to(env.device)
     try:
         protagonist.load_state_dict(checkpoint["protagonist"])
         adversary.load_state_dict(checkpoint["adversary"])

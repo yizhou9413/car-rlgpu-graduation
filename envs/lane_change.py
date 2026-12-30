@@ -1,17 +1,13 @@
 """Batched 14-DOF path tracking shared by the single and double lane changes."""
 
 import math
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 import torch
 
+from .integrated_control import IntegratedControlEnv
 from .rewards import combine_rewards, control_rewards, reward_signals, ride_rewards
-
-sys.path.append(str(Path(__file__).resolve().parents[1] / "xcar-simulation"))
-from gpu_vectorized_car_env import GPUVectorizedCarEnv
 
 
 @dataclass(frozen=True)
@@ -28,11 +24,10 @@ class LaneRewardWeights:
     settle_steer: float
 
 
-class LaneChangeEnv(GPUVectorizedCarEnv):
+class LaneChangeEnv(IntegratedControlEnv):
     """World X is forward, Y is left. Each transition specifies start X, end X and signed ΔY."""
 
     target_speed = 20.0
-    reward_on_eval = True
     reward_weights: LaneRewardWeights
     success_bonus = 30.
     failure_cost = 50.
@@ -44,9 +39,7 @@ class LaneChangeEnv(GPUVectorizedCarEnv):
     noise_scale = None
 
     def __init__(self, preset_name, n, device, *, vehicle_model="14dof", obs_noise=False, **kwargs):
-        if vehicle_model != "14dof":
-            raise ValueError("Lane changes require the 14-DOF vehicle model")
-        super().__init__(preset_name, n, device=device, vehicle_model=vehicle_model, drivetrain="iwd", **kwargs)
+        super().__init__(preset_name, n, device, vehicle_model=vehicle_model, **kwargs)
         self.num_states = 32
         self.observation_space = self.box_class(
             low=-np.inf, high=np.inf, shape=(self.num_states,), dtype=self.observation_space.dtype,
@@ -56,9 +49,6 @@ class LaneChangeEnv(GPUVectorizedCarEnv):
         self.preview = self._tensor([0., 1., 3., 5.])
         self.reset_state_std = self._tensor([.3, .2, .03, .1])
         self.reset_action_std = self._tensor([.01, 1., 1., 1., 1.])
-        self.steer_alpha = min(0.5, self.dt / (self.dt + 0.03))
-        self.steer_step = 10.5 * self.dt
-        self.steer_limit = self.preset_data["actuators"]["max_steer"]
         self.reset_torque = min(30., self.preset_data["actuators"]["max_torque"])
         self.perfect_trajectory = self._generate_perfect_trajectory()
         self.max_steps = int(1.5 * self.perfect_trajectory["num_steps"])
@@ -117,19 +107,6 @@ class LaneChangeEnv(GPUVectorizedCarEnv):
     def get_trajectory_reference_multi(self, x_positions, offsets):
         return self.get_trajectory_reference(self._tensor(x_positions)[:, None] + self._tensor(offsets))
 
-    def _tyre_diagnostics(self):
-        # Use the tyre model's combined coefficient before additive force noise.
-        # Dividing noisy Fx/Fy by Fz would amplify noise as a wheel lifts off.
-        contact_mu = self.es[:, 28:32]
-        fz = self.es[:, 44:48]
-        right, left = fz[:, ::2], fz[:, 1::2]
-        self.lltr = (right - left) / (right + left).clamp_min(1e-6)
-        mu = self.p_tyre[:, 2:3]
-        if self.adversary is not None and self.adversary.parameters is not None:
-            mu_l, mu_r = self.adversary.parameters[:, :2].unbind(1)
-            mu = mu + torch.stack((mu_r, mu_l, mu_r, mu_l), dim=1)
-        self.utilization = torch.where(fz > 0, contact_mu / mu.clamp_min(1e-6), 0.)
-
     def obs(self):
         x, y, yaw = self.s[:, :3].unbind(1)
         ref = self.get_trajectory_reference_multi(x, self.preview)
@@ -161,7 +138,7 @@ class LaneChangeEnv(GPUVectorizedCarEnv):
 
     def tracking_rewards(self):
         # Use the actual step displacement. Absolute X is also randomized on reset.
-        dx = self.s[:, 0] - self.prev_x
+        dx = self.s[:, 0] - self.prev_xy[:, 0]
         lateral, heading = self.recent_obs[:, :2].unbind(1)
         speed_error = self.es[:, 6] - self.target_speed
         weights = self.reward_weights
@@ -240,15 +217,6 @@ class LaneChangeEnv(GPUVectorizedCarEnv):
             state[:, 7:9] = (torch.rand_like(state[:, 7:9]) - .5) * self._tensor(self.angle_range)
         return state
 
-    def reset(self):
-        self.reward_components = {}
-        obs = super().reset()
-        self.last_steer = self.u[:, 0].clone()
-        self.filtered_steer = self.last_steer.clone()
-        self.prev_x = self.s[:, 0]
-        self.prev_action = self.u
-        return obs
-
     def reset_done_envs(self):
         mask = self.is_done.bool()
         count = int(mask.sum().item())
@@ -287,22 +255,6 @@ class LaneChangeEnv(GPUVectorizedCarEnv):
         self.es = torch.where(mask[:, None], self.dynamics.compute_extended_state(self.s), self.es)
         reset_obs = self.obs()
         self.current_obs = torch.where(mask[:, None], reset_obs, self.current_obs)
-        self.prev_x = torch.where(mask, self.s[:, 0], self.prev_x)
+        self.prev_xy = torch.where(mask[:, None], self.s[:, :2], self.prev_xy)
         self.prev_action = torch.where(mask[:, None], self.u, self.prev_action)
         return self.current_obs
-
-    def step(self, action, *, auto_reset=True, **kwargs):
-        if auto_reset:
-            self.reset_done_envs()
-        command = self._tensor(action).clone()
-        if command.shape != (self.n, self.num_actions) or not torch.isfinite(command).all():
-            raise ValueError(f"Expected finite physical commands of shape ({self.n}, {self.num_actions})")
-        steer = command[:, 0].clamp(-self.steer_limit, self.steer_limit)
-        limited = self.last_steer + (steer - self.last_steer).clamp(-self.steer_step, self.steer_step)
-        command[:, 0] = torch.lerp(self.filtered_steer, limited, self.steer_alpha)
-        self.prev_x = self.s[:, 0]
-        self.prev_action = self.u
-        result = super().step(command, **kwargs)
-        self.last_steer = limited.detach()
-        self.filtered_steer = command[:, 0].detach().clone()
-        return result

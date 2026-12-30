@@ -1,6 +1,24 @@
 const mono = 'Consolas,"Liberation Mono",monospace';
 const tau = Math.PI * 2;
 
+// Use elapsed time for a single environment. Keep sub-step precision between
+// animation frames so rendering, network polling and batch size cannot set the pace.
+export class PlaybackClock {
+  rate = 1;
+  step = 0;
+  lastTime = 0;
+
+  reset(step, now) {
+    this.step = step;
+    this.lastTime = now;
+  }
+
+  advance(now, dt) {
+    this.step += ((now - this.lastTime) * this.rate) / (1000 * dt);
+    this.lastTime = now;
+  }
+}
+
 export function surface(canvas) {
   const { width, height } = canvas.getBoundingClientRect();
   if (!(width && height)) return null;
@@ -263,20 +281,84 @@ function vehicle(ctx, scene, { project, sx, sy }, pose, focus) {
   ctx.restore();
 }
 
+// A rolling plan belongs to a single environment and snapshot, never the run.
+function trackingView(view, scene, route, pose, trail, options) {
+  const { ctx, width, height } = view;
+  grid(view, options.focus);
+  if (!route?.length || !route.every(Number.isFinite)) return;
+  const points = [];
+  for (let i = 0; i < route.length; i += 2) points.push([route[i], route[i + 1]]);
+  const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const scale = Math.min(width / (x1 - x0 + 10), height / (y1 - y0 + 14));
+  const project = ([x, y]) => [width / 2 + (x - (x0 + x1) / 2) * scale, height / 2 - (y - (y0 + y1) / 2) * scale];
+  const line = path(points.map(project));
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  stroke(ctx, line, "#374756", 2 * scene.lateral_limit * scale);
+  if (options.reference) {
+    stroke(ctx, line, "#ebf4ffbd", options.focus ? 1.8 : 1, [7, 6]);
+    // Previews are ego-relative to the recorded pose even during replay.
+    const [x, y, yaw] = options.sampledPose || pose;
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const preview = options.preview;
+    let previous = null;
+    for (let i = 0; i < (preview?.length || 0); i += 7) {
+      if (!preview[i + 6]) continue;
+      const dx = preview[i], dy = preview[i + 1];
+      const [px, py] = project([x + c * dx - s * dy, y + s * dx + c * dy]);
+      ctx.beginPath();
+      ctx.arc(px, py, options.focus ? 4 : 2, 0, tau);
+      ctx.fillStyle = "#8bd6ff";
+      ctx.fill();
+      if (options.focus && (!previous || Math.hypot(previous[0] - px, previous[1] - py) > 46)) {
+        ctx.font = "11px " + mono;
+        ctx.textAlign = "center";
+        ctx.fillText(Number(scene.preview_times_s[i / 7].toFixed(3)) + "s", px, py - 10);
+        previous = [px, py];
+      }
+    }
+  }
+  if (options.trail) drawTrail(ctx, project, trail, options.focus);
+  vehicle(ctx, scene, { project, sx: scale, sy: scale }, pose, options.focus);
+  if (options.focus) ruler(view, scale);
+}
+
 const renderers = new Map([
   ["fixed_circle", fixedCircle],
   ["lane_change", laneChange],
 ]);
+
+// The track does not move. Share its raster across equal-sized split views.
+const tracks = new Map();
+function trackFor(view, scene, options, render) {
+  const { ctx, width, height } = view;
+  const key = [width, height, ctx.canvas.width, ctx.canvas.height, options.focus, options.reference].join();
+  const cached = tracks.get(key);
+  if (cached?.scene === scene) return cached;
+  const image = document.createElement("canvas");
+  image.width = ctx.canvas.width;
+  image.height = ctx.canvas.height;
+  const background = { ctx: image.getContext("2d"), width, height };
+  background.ctx.setTransform(ctx.getTransform());
+  grid(background, options.focus);
+  const entry = { scene, image, projection: render(background, scene, options) };
+  if (tracks.size >= 4) tracks.delete(tracks.keys().next().value);
+  tracks.set(key, entry);
+  return entry;
+}
 
 export function drawScene(canvas, run, pose, trail, options) {
   const view = surface(canvas);
   if (!view) return;
   const { ctx, width, height } = view;
   ctx.save();
-  grid(view, options.focus);
   const render = renderers.get(run.scene.type);
-  if (render) {
-    const projection = render(view, run.scene, options);
+  if (run.scene.type === "trajectory_tracking") {
+    trackingView(view, run.scene, options.route, pose, trail, options);
+  } else if (render) {
+    const { image, projection } = trackFor(view, run.scene, options, render);
+    ctx.drawImage(image, 0, 0, width, height);
     if (options.trail) drawTrail(ctx, projection.project, trail, options.focus);
     vehicle(ctx, run.scene, projection, pose, options.focus);
   } else {

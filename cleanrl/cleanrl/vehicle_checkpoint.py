@@ -15,7 +15,12 @@ def env_metadata(args, env):
         "solver": solver,
         "rk4_substeps": getattr(env, "rk4_substeps", None) if solver == "rk4" else None,
         "dt": getattr(env, "dt", None),
+        # Uniform subdivisions are already described by dt and rk4_substeps.
+        **({"integration_dt": env.integration_dt}
+           if solver == "rk4" and getattr(env, "integration_dt", None) is not None
+           and abs(env.integration_dt * env.rk4_substeps - env.dt) > 1e-12 else {}),
         "observation_size": env.num_states,
+        **({"tracking": env.tracking_config} if hasattr(env, "tracking_config") else {}),
         "action_size": env.num_actions,
         "action_scale": torch.as_tensor(env.action_scale).tolist(),
     }

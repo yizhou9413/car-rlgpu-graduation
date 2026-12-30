@@ -94,6 +94,13 @@ select { appearance:none; padding:0 30px 0 11px; text-overflow:ellipsis; backgro
 .panel-head h2 .ico { width:19px; height:19px; color:var(--brand) }
 .caption,#page-position,.records-footer,.chart-footer { font-size:12px; color:var(--soft) }
 .view-tools { margin-left:auto; gap:10px }
+.rate-control { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--muted); white-space:nowrap }
+#playback-rate { width:76px; padding-inline:9px 22px; font-weight:650; color:var(--brand-ink); background-color:var(--pale); border-color:transparent }
+#playback-rate:disabled { color:var(--muted); background-color:var(--tint); opacity:1 }
+#scene-pause { display:none }
+.expanded #scene-pause { display:inline-flex }
+#replay { gap:5px; color:var(--brand-ink); font-weight:600 }
+#replay .ico { width:14px; height:14px }
 .segments { gap:2px; background:var(--tint); padding:3px; border-radius:8px }
 .segments button { padding:0 10px; height:27px; border:1px solid transparent; border-radius:6px; font-weight:500; color:var(--muted); font-size:12px }
 .segments button:hover { color:var(--brand-ink) }
@@ -116,7 +123,7 @@ select { appearance:none; padding:0 30px 0 11px; text-overflow:ellipsis; backgro
 .env-title i { width:7px; height:7px; background:#43e1bb; border-radius:50%; box-shadow:0 0 9px #38e0bf88 }
 .env-title i.failed { background:#fa806a }
 .env-title i.timeout { background:#ffb350 }
-.env-ep { top:43px; color:#adc0cd; font:12px var(--font) }
+.env-ep { top:43px; color:#adc0cd; font:12px var(--font); font-variant-numeric:tabular-nums }
 .env-footer { bottom:20px; align-items:baseline; color:#adbdcc; font-family:var(--font); font-size:13px; gap:6px }
 .env-footer b { color:white; font-size:26px; font-weight:650; letter-spacing:-.02em; line-height:1.2 }
 .env-reward { margin-left:auto; color:#56e3c4 }
@@ -258,6 +265,10 @@ tr:hover { background:var(--tint) }
   .panel-head h2 { font-size:15px; gap:6px }
   #last-update,.brand span { display:none }
 }
+@media(min-width:921px) and (max-width:1120px), (max-width:620px) {
+  .rate-control span { display:none }
+  .scenes-panel .caption { display:none }
+}
 @media(max-width:1050px) {
   .run-meta { display:none }
   .stat strong { font-size:22px }
@@ -352,6 +363,8 @@ tr:hover { background:var(--tint) }
   #donut { width:33px; height:33px; top:33px; right:12px }
   #outcomes { font-size:11px }
   .scenes-panel .panel-head { flex-wrap:wrap; gap:7px; padding:9px 12px }
+  #timeline { padding-inline:10px; gap:7px }
+  #playback-rate { width:65px; padding-inline:5px 16px; background-position:calc(100% - 10px) 52%,calc(100% - 6px) 52% }
   .view-tools { gap:5px }
   .scenes-panel .caption { display:none }
   #view-modes button { padding:0 6px }
@@ -376,6 +389,12 @@ tr:hover { background:var(--tint) }
   .chart-footer { font-size:11px; padding-inline:12px }
   th,td { padding:10px 12px }
 }
+@media(max-width:390px) {
+  .scenes-panel h2 .ico { display:none }
+  .scenes-panel .panel-head { padding-inline:8px; gap:3px }
+  #view-modes button { padding-inline:4px }
+  .expanded .panel-head h2 { display:none }
+}
 @media(max-width:380px) {
   nav .ico,#last-update { display:none }
   .run-meta { display:none }
@@ -389,6 +408,9 @@ tr:hover { background:var(--tint) }
 }
 @media(max-width:355px) {
   .stat .spark { display:none }
+  .view-tools { gap:3px }
+  .view-tools .icon-btn { width:24px }
+  #view-modes button { padding-inline:3px }
   .scene-footer { justify-content:center; gap:10px }
 }
 @media(prefers-reduced-motion:reduce) {

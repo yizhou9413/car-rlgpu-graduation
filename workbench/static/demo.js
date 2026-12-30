@@ -68,14 +68,19 @@ const tracking = [
   "time_out",
 ];
 
+const startStep = 768;
+const laneSpeed = 20;
+const tau = Math.PI * 2;
+
+function laneY(task, x) {
+  const shift = (a, b) => (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, (x - a) / (b - a))))) / 2;
+  return task === "singlelane" ? 3.5 * shift(20, 40) : 3.2 * (shift(22, 40) - shift(51, 67));
+}
+
 function laneScene(task) {
   const single = task === "singlelane";
   const end = single ? 70 : 97;
-  const shift = (x, a, b) => (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, (x - a) / (b - a))))) / 2;
-  const reference = Array.from({ length: end * 4 + 1 }, (_, i) => {
-    const x = i / 4;
-    return [x, single ? 3.5 * shift(x, 20, 40) : 3.2 * (shift(x, 22, 40) - shift(x, 51, 67))];
-  });
+  const reference = Array.from({ length: end * 4 + 1 }, (_, i) => [i / 4, laneY(task, i / 4)]);
   return {
     type: "lane_change",
     label: tasks[task],
@@ -91,7 +96,7 @@ export function demonstration() {
   const run = structuredClone(demoRun);
   run.planned_global_steps = 262144;
   let domain = 0.12,
-    step = 768,
+    step = startStep,
     ids = [],
     history = [];
   function metrics(s) {
@@ -160,112 +165,120 @@ export function demonstration() {
     columns.push("terminal_failure");
     run.groups.rewards = { label: "演示奖励分项", columns: columns.map(n => "reward_" + n) };
     history = [];
-    step = 768;
+    step = startStep;
     for (let s = 60; s < step; s += 6) history.push(metrics(s));
     resample();
   }
 
-  function position(s, id) {
-    if (run.scene.type === "fixed_circle") {
-      const a = s * (0.008 + (id % 9) * 0.00055) + id * 2.31;
-      const r = run.scene.radius * (1 + Math.sin(a * 2 + id) * domain);
-      return [r * Math.cos(a), run.scene.center[1] + r * Math.sin(a), a + Math.PI / 2 + 0.82 + 0.12 * Math.sin(a)];
-    }
-    const x = (run.scene.finish_x * s) / 360;
-    const i = Math.round(x * 4);
-    const ref = run.scene.reference;
-    const heading = Math.atan((ref[i + 1][1] - ref[i][1]) * 4);
-    const lateral = domain * 3 * Math.sin(x / 9 + id);
-    return [x, ref[i][1] + lateral, heading + 0.04 * Math.cos(x / 9 + id), ref[i][1], heading];
+  function episodeLength(id) {
+    if (run.scene.type === "lane_change") return Math.round(run.scene.finish_x / (laneSpeed * run.dt));
+    const nominalSpeed = 3.8 + 0.5 * Math.sin(id);
+    return Math.round((tau * run.scene.radius) / (nominalSpeed * run.dt));
   }
 
-  // Synthetic signals illustrate the UI only. No training actions are sent.
-  function frame() {
-    step += 6;
-    const current = metrics(step);
-    history.push(current);
-    if (history.length > 300) history.shift();
+  // Evaluate the same continuous path for the car, trail and velocity. Extend the
+  // path across the end for derivatives only, never differentiate through a reset.
+  function position(s, id, duration) {
+    if (run.scene.type === "fixed_circle") {
+      const a = (tau * s) / duration + id * 2.31;
+      const r = run.scene.radius * (1 + Math.sin(a * 2 + id) * domain);
+      const dr = run.scene.radius * 2 * Math.cos(a * 2 + id) * domain;
+      const course = a + Math.PI / 2 - Math.atan2(dr, r);
+      return [r * Math.cos(a), run.scene.center[1] + r * Math.sin(a), course + 0.82 + 0.12 * Math.sin(a)];
+    }
+    const x = laneSpeed * s * run.dt;
+    const refY = laneY(run.task, x);
+    const slope = (laneY(run.task, x + 0.01) - laneY(run.task, x - 0.01)) / 0.02;
+    const lateral = domain * 3 * Math.sin(x / 9 + id);
+    const course = Math.atan(slope + (domain / 3) * Math.cos(x / 9 + id));
+    return [x, refY + lateral, course - 0.035 * Math.cos(id + x / 7), refY, Math.atan(slope)];
+  }
+
+  function sample(id, atStep) {
     const circle = run.scene.type === "fixed_circle";
-    const envs = ids.map(id => {
-      const offset = step + id * 11 + 120;
-      const episodeStep = ((offset - 1) % 360) + 1;
-      const s = circle ? step : episodeStep;
-      const [x, y, yaw, refY, heading] = position(s, id);
-      const speed = (circle ? 3.8 : 20) + 0.85 * Math.sin(yaw + id);
-      const slip = circle ? -0.82 - 0.12 * Math.sin(yaw) : 0.035 * Math.cos(id + x / 7);
-      const rate = circle ? speed / run.scene.radius : 1.5 * yaw;
-      const roll = 0.05 * Math.cos(yaw),
-        pitch = 0.024 * Math.sin(yaw);
-      const outcome = episodeStep === 360 ? (id % 5 ? (circle ? 2 : 3) : 1) : 0;
-      const rewards = circle
-        ? [0.6, -(domain ** 2), -0.04, 0, 1.37 - 2 * (slip + 1) ** 2, -0.015, -0.023]
-        : [
-            1.5,
-            -1.5 * (y - refY) ** 2,
-            -0.5 * (yaw - heading) ** 2,
-            -0.02 * (speed - 20) ** 2,
-            -0.08,
-            0,
-            -0.02,
-            -0.01,
-            -0.02,
-          ];
-      rewards.push(-8 * roll ** 2, -8 * pitch ** 2, -0.001, -0.004, -0.003, -0.002, -0.003, -0.006);
-      if (!circle) rewards.push(outcome === 3 ? 30 : 0);
-      if (outcome === 1) rewards.fill(0);
-      rewards.push(outcome === 1 ? -50 : 0);
-      const reward = rewards.reduce((a, b) => a + b, 0);
-      const trail = Array.from({ length: Math.min(Math.ceil(episodeStep / 6), 32) }, (_, i) =>
-        position(s - 6 * i, id).slice(0, 2),
-      ).reverse();
-      const row = {
-        id,
-        episode: Math.ceil(offset / 360),
-        episode_step: episodeStep,
-        outcome,
-        rewards,
-        reward,
-        return: episodeStep * (1.06 + 0.11 * Math.sin(id)),
-        trail,
-        state: [
-          x,
-          y,
-          yaw,
-          speed * Math.cos(yaw + slip),
-          speed * Math.sin(yaw + slip),
-          rate,
-          0.003 * Math.sin(yaw),
-          roll,
-          pitch,
-        ],
-        action: [circle ? 0.18 * Math.cos(id / 2 + yaw) : yaw * 0.45, 120, 130, 240, 210, 420, 390, -260, -300],
-        diagnostics: [speed, slip, 0.22 * Math.sin(yaw)],
-        tyre: [
-          10.8 * (1 + domain * Math.cos(id)),
-          1.65 * (1 + domain * Math.sin(id)),
-          0.92 + domain * Math.cos(id * 2),
-          0.35,
-        ],
-      };
-      if (!circle)
-        row.tracking = [
-          refY,
-          heading,
-          y - refY,
-          yaw - heading,
-          x / run.scene.reference.at(-1)[0],
-          roll * 6,
-          roll * 7,
-          0.73,
-          0.68,
-          0.78,
-          0.67,
-          +(outcome === 3),
-          +(outcome === 1),
-          +(outcome === 2),
+    const duration = episodeLength(id);
+    const offset = atStep - startStep + id * 11;
+    const episodeStep = (offset % duration) + 1;
+    const [x, y, yaw, refY, heading] = position(episodeStep, id, duration);
+    const before = position(episodeStep - 0.5, id, duration);
+    const after = position(episodeStep + 0.5, id, duration);
+    const vx = (after[0] - before[0]) / run.dt;
+    const vy = (after[1] - before[1]) / run.dt;
+    const rate = (after[2] - before[2]) / run.dt;
+    const speed = Math.hypot(vx, vy);
+    const beta = Math.atan2(vy, vx) - yaw;
+    const slip = Math.atan2(Math.sin(beta), Math.cos(beta));
+    const roll = 0.05 * Math.cos(yaw),
+      pitch = 0.024 * Math.sin(yaw);
+    const outcome = episodeStep === duration ? (id % 5 ? (circle ? 2 : 3) : 1) : 0;
+    const rewards = circle
+      ? [0.6, -(domain ** 2), -0.04, 0, 1.37 - 2 * (slip + 1) ** 2, -0.015, -0.023]
+      : [
+          1.5,
+          -1.5 * (y - refY) ** 2,
+          -0.5 * (yaw - heading) ** 2,
+          -0.02 * (speed - 20) ** 2,
+          -0.08,
+          0,
+          -0.02,
+          -0.01,
+          -0.02,
         ];
-      return row;
-    });
+    rewards.push(-8 * roll ** 2, -8 * pitch ** 2, -0.001, -0.004, -0.003, -0.002, -0.003, -0.006);
+    if (!circle) rewards.push(outcome === 3 ? 30 : 0);
+    if (outcome === 1) rewards.fill(0);
+    rewards.push(outcome === 1 ? -50 : 0);
+    const reward = rewards.reduce((a, b) => a + b, 0);
+    const trail = Array.from({ length: Math.min(Math.ceil(episodeStep / 6), 32) }, (_, i) =>
+      position(episodeStep - 6 * i, id, duration).slice(0, 2),
+    ).reverse();
+    const row = {
+      id,
+      episode: Math.floor(offset / duration) + 1,
+      episode_step: episodeStep,
+      outcome,
+      rewards,
+      reward,
+      return: episodeStep * (1.06 + 0.11 * Math.sin(id)),
+      trail,
+      state: [x, y, yaw, vx, vy, rate, 0.003 * Math.sin(yaw), roll, pitch],
+      action: [circle ? 0.18 * Math.cos(id / 2 + yaw) : yaw * 0.45, 120, 130, 240, 210, 420, 390, -260, -300],
+      diagnostics: [speed, slip, 0.22 * Math.sin(yaw)],
+      tyre: [
+        10.8 * (1 + domain * Math.cos(id)),
+        1.65 * (1 + domain * Math.sin(id)),
+        0.92 + domain * Math.cos(id * 2),
+        0.35,
+      ],
+    };
+    if (!circle)
+      row.tracking = [
+        refY,
+        heading,
+        y - refY,
+        yaw - heading,
+        x / run.scene.reference.at(-1)[0],
+        roll * 6,
+        roll * 7,
+        0.73,
+        0.68,
+        0.78,
+        0.67,
+        +(outcome === 3),
+        +(outcome === 1),
+        +(outcome === 2),
+      ];
+    return row;
+  }
+
+  // Sampling is independent of animation frames and never advances the clock.
+  function frame(atStep = step) {
+    step = atStep;
+    const current = metrics(step);
+    if (history.at(-1)?.step !== current.step) history.push(current);
+    if (history.length > 300) history.shift();
+    const envs = ids.map(id => sample(id, step));
+
     return {
       version: 1,
       status: "running",
@@ -281,6 +294,7 @@ export function demonstration() {
   return {
     run,
     frame,
+    sample,
     resample,
     tasks,
     setTask,

@@ -33,33 +33,19 @@ from torch.distributions import Normal
 from torch.nn import functional as F
 
 from .vehicle_checkpoint import env_metadata, save_checkpoint
+from .vehicle_network import checkpoint_network, network_spec, make_mlp
 
 
 CHECKPOINT_FORMAT = "cleanrl_vehicle_ppo"
 CHECKPOINT_VERSION = 1
 
 
-def make_mlp(input_size, output_size, hidden_sizes, output_gain):
-    layers = []
-    for hidden_size in hidden_sizes:
-        layer = nn.Linear(input_size, hidden_size)
-        nn.init.orthogonal_(layer.weight, math.sqrt(2.0))
-        nn.init.zeros_(layer.bias)
-        layers.extend((layer, nn.Tanh()))
-        input_size = hidden_size
-    output = nn.Linear(input_size, output_size)
-    nn.init.orthogonal_(output.weight, output_gain)
-    nn.init.zeros_(output.bias)
-    layers.append(output)
-    return nn.Sequential(*layers)
-
-
 class Agent(nn.Module):
-    def __init__(self, obs_size, action_size, hidden_size, action_mask=None):
+    def __init__(self, obs_size, action_size, hidden_size, action_mask=None, *, network=None):
         super().__init__()
         hidden_sizes = (4 * hidden_size, 2 * hidden_size, hidden_size)
-        self.critic = make_mlp(obs_size, 1, hidden_sizes, output_gain=1.0)
-        self.actor_mean = make_mlp(obs_size, action_size, hidden_sizes, output_gain=0.01)
+        self.critic = make_mlp(obs_size, 1, hidden_sizes, output_gain=1.0, network=network)
+        self.actor_mean = make_mlp(obs_size, action_size, hidden_sizes, output_gain=0.01, network=network)
         self.actor_logstd = nn.Parameter(torch.zeros(action_size))
         self.register_buffer("action_mask", action_mask, persistent=False)
 
@@ -222,7 +208,8 @@ def train(args, env, config, directory):
     from torch.utils.tensorboard import SummaryWriter
 
     observation = env.reset()
-    agent = Agent(env.num_states, env.num_actions, args.mlp_size_last).to(env.device)
+    network = network_spec(env)
+    agent = Agent(env.num_states, env.num_actions, args.mlp_size_last, network=network).to(env.device)
     optimizer = torch.optim.Adam(agent.parameters(), lr=config["learning_rate"], eps=1e-5)
     rollout = Rollout.allocate(args.horizon, observation, env.num_actions)
     episode_returns = observation.new_zeros(env.n)
@@ -271,6 +258,7 @@ def train(args, env, config, directory):
                     "format": CHECKPOINT_FORMAT,
                     "version": CHECKPOINT_VERSION,
                     "metadata": metadata,
+                    "network": network,
                     "epoch": epoch,
                     "global_step": global_step,
                     "hidden_size": args.mlp_size_last,
@@ -309,7 +297,8 @@ def evaluate(args, env, directory):
     state_dict = checkpoint.get("agent")
     if not isinstance(hidden_size, int) or hidden_size <= 0 or not isinstance(state_dict, dict):
         raise ValueError(f"Invalid 14DOF PPO policy in {path}")
-    agent = Agent(env.num_states, env.num_actions, hidden_size).to(env.device)
+    network = checkpoint_network(env, checkpoint)
+    agent = Agent(env.num_states, env.num_actions, hidden_size, network=network).to(env.device)
     try:
         agent.load_state_dict(state_dict)
     except RuntimeError as exc:

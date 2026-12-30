@@ -116,7 +116,7 @@ def main():
     if data_file is None:
         if args.run_dir is None:
             runs = Path(__file__).resolve().parents[2] / "runs"
-            candidates = (*runs.glob("fixed_circle_iwd-*/evaluations/*/*.pth"), *runs.glob("fixed_circle_iwd-*/*.pth"))
+            candidates = (*runs.glob("*/evaluations/*/*.pth"), *runs.glob("*/*.pth"))
         else:
             candidates = (*args.run_dir.glob("*.pth"), *args.run_dir.glob("evaluations/*/*.pth"))
         data_file = max(candidates, key=lambda path: path.stat().st_mtime_ns, default=None)
@@ -133,6 +133,11 @@ def main():
     else:
         pose, radius = plot_planar(data, output)
     reference = data["metadata"].get("reference_xy_m") if isinstance(data, dict) else None
+    if isinstance(data, dict) and "tracking" in data:
+        columns = data["columns"]["tracking"]
+        if "reference_x_m" in columns:
+            indices = [columns.index(name) for name in ("reference_x_m", "reference_y_m")]
+            reference = data["tracking"][:, indices].numpy()
     plot_trajectory(pose, radius, output, reference)
 
 

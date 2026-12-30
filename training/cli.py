@@ -12,9 +12,14 @@ from .experiments import RUNS_ROOT, allocate_directory, read_run, resolve_evalua
 RUN_DEFAULTS = {
     "car_preset": "sport_sedan_ev",
     "solver": "rk4",
-    "substeps": 2,
+    "substeps": None,
+    "integration_dt": None,
     "device": "cuda:0",
     "dt": 0.01,
+    "preview_points": None,
+    "preview_dt": None,
+    "preview_horizon": None,
+    "replan_period": .5,
     "disturbed": False,
     "randomize_tyre": None,
     "seed": 2025,
@@ -25,7 +30,7 @@ RUN_DEFAULTS = {
     "workbench_period": 0.5,
     "checkpoint": None,
 }
-DEFAULT_TASK = "fixed_circle_iwd"
+DEFAULT_TASK = "trajectory_tracking"
 
 
 def parse_args(algorithm, argv=None):
@@ -53,9 +58,15 @@ def parse_args(algorithm, argv=None):
         parser.add_argument("--score-to-win", type=int, help="Return threshold for early stopping")
     parser.add_argument("--car-preset", help=f"Vehicle preset (default: {RUN_DEFAULTS['car_preset']})")
     parser.add_argument("--solver", choices=("rk4", "dopri5"))
-    parser.add_argument("--substeps", type=int, help="RK4 substeps per simulation step")
+    integration = parser.add_mutually_exclusive_group()
+    integration.add_argument("--substeps", type=int, help="Legacy equal RK4 subdivisions per control step")
+    integration.add_argument("--integration-dt", type=float, help="Nominal RK4 integration step in seconds")
     parser.add_argument("--device")
-    parser.add_argument("--dt", type=float)
+    parser.add_argument("--control-dt", "--dt", dest="dt", type=float, help="Policy control period in seconds")
+    parser.add_argument("--preview-points", type=int, help="Future poses excluding current pose (default 8)")
+    parser.add_argument("--preview-dt", type=float, help="Interval between preview poses in seconds")
+    parser.add_argument("--preview-horizon", type=float, help="Total preview horizon in seconds (default 4)")
+    parser.add_argument("--replan-period", type=float, help="Training planner refresh interval in seconds")
     parser.add_argument("--disturbed", action="store_true")
     parser.add_argument("--no-disturbed", dest="disturbed", action="store_false")
     parser.add_argument("--randomize-tyre", nargs="?", const="big", choices=("big", "small", "off"))
@@ -64,7 +75,8 @@ def parse_args(algorithm, argv=None):
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--num-parallel", type=int, help="Number of parallel training environments")
     parser.add_argument("--lr-schedule", choices=backend.lr_schedules)
-    parser.add_argument("--mlp-size-last", type=int)
+    parser.add_argument("--mlp-size-last", type=int,
+                        help="Base width for tracking encoders (64 by default), legacy MLP scale for fixed tasks")
     parser.add_argument("--gamma", type=float)
     parser.add_argument("--horizon", type=int, help="Environment steps per training rollout")
     parser.add_argument("--save-freq", type=int)
@@ -132,6 +144,19 @@ def parse_args(algorithm, argv=None):
                     raise ValueError("--adv-groups must select a, b, c, a combination, or none")
                 groups = "".join(sorted(set(groups)))
             args.adv_groups = groups
+        if "integration_dt" in explicit:
+            args.substeps = None
+        elif "substeps" in explicit:
+            args.integration_dt = None
+        if args.env == "trajectory_tracking":
+            from envs.tracking_observation import preview_grid
+
+            args.preview_points, args.preview_dt = preview_grid(args.preview_points, args.preview_dt, args.preview_horizon)
+            args.preview_horizon = args.preview_points * args.preview_dt
+            if args.solver == "rk4" and args.integration_dt is None and args.substeps is None:
+                args.integration_dt = min(.005, args.dt)
+        if args.integration_dt is None and args.substeps is None:
+            args.substeps = 2
         validate_args(args, backend)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -150,6 +175,10 @@ def validate_args(args, backend):
         raise ValueError(f"{args.algorithm.upper()} --lr-schedule must be one of {', '.join(backend.lr_schedules)}")
     if not math.isfinite(args.dt) or args.dt <= 0:
         raise ValueError("--dt must be finite and positive")
+    if args.integration_dt is not None and (args.solver != "rk4" or not 0 < args.integration_dt <= args.dt):
+        raise ValueError("--integration-dt requires RK4 and must be positive and no larger than --control-dt")
+    if args.env == "trajectory_tracking" and not args.dt <= args.replan_period <= args.preview_horizon:
+        raise ValueError("--replan-period must lie between --control-dt and the preview horizon")
     if not 0 <= args.gamma <= 1:
         raise ValueError("--gamma must be between 0 and 1")
     if not 0 <= args.seed < 2**32:
@@ -173,6 +202,11 @@ def main(algorithm, argv=None):
         sys.path.insert(0, str(PROJECT_ROOT / "cleanrl"))
         runner = import_module(ALGORITHMS[algorithm].module)
         env = make_env(args)
+        if args.train_or_test == "train" and hasattr(env, "observation_groups"):
+            from cleanrl.vehicle_network import network_spec
+
+            args.network = network_spec(env)
+            print(f"Tracking fusion | feedback, preview, history = {env.observation_groups}", flush=True)
         evaluation_options = {}
         if algorithm == "rarl":
             if args.train_or_test == "test":

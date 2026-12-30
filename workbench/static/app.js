@@ -2,7 +2,7 @@ import { labelOf, shortGroups, rewardGroups, quick, parseReward, signalMetrics }
 import { demonstration } from "./demo.js";
 import { icon } from "./icons.js";
 import { chart, spark, formatMetric } from "./charts.js";
-import { drawScene } from "./scenes.js";
+import { drawScene, PlaybackClock } from "./scenes.js";
 
 const $ = id => document.getElementById(id);
 const demo = demonstration();
@@ -34,7 +34,12 @@ let snapshots = [];
 let recordPage = 0;
 const rowsPerPage = 24;
 let pendingResample = null;
-let paused = false;
+let reviewing = false;
+let replaying = false;
+const playback = new PlaybackClock();
+let lastPaint = 0;
+let lastSample = 0;
+let visibleCards = [];
 let manualSource = false;
 let reachable = true;
 let generation = 0;
@@ -78,7 +83,8 @@ function message(text) {
 }
 
 function phase() {
-  if (paused) return [run.id === "demo" ? "演示已暂停" : "画面已暂停", "done"];
+  if (replaying) return ["快照回放", ""];
+  if (reviewing) return [run.id === "demo" ? "演示已暂停" : "画面已暂停", "done"];
   if (run.id === "demo") return ["演示模式", ""];
   if (!reachable) return ["连接中断", "stale"];
   if (!frame) return ["等待采样", "stale"];
@@ -101,8 +107,20 @@ function renderStatus() {
   changeText($("source-status").lastElementChild, text);
   $("source-status").className = `status-chip ${style}`;
   changeText($("last-update"), frame?.captured_at ? `更新于 ${clock(frame.captured_at)}` : "");
-  $("resample").disabled = paused || !!pendingResample || (run.id !== "demo" && style !== "live");
-  $("pause").disabled = !snapshots.length;
+  $("resample").disabled = reviewing || !!pendingResample || (run.id !== "demo" && style !== "live");
+  $("scene-pause").disabled = $("pause").disabled = !snapshots.length;
+  const demoMode = run.id === "demo";
+  const rate = $("playback-rate");
+  rate.options[0].hidden = demoMode;
+  changeText(rate.options[0], frame && frame.status !== "running" ? "最新" : "实时");
+  const value = demoMode || reviewing ? String(playback.rate) : "live";
+  if (rate.value !== value) rate.value = value;
+  rate.disabled = !demoMode && snapshots.length < 2;
+  rate.title = demoMode
+    ? "演示播放倍率 · 1× 对应实际仿真时间"
+    : rate.disabled
+      ? "至少需要两帧快照才能回放"
+      : "选择倍率回放已接收的快照，选择实时返回最新画面";
 }
 
 function renderSummary() {
@@ -165,7 +183,20 @@ function makeCard() {
   return card;
 }
 
+function drawRow(card, row) {
+  const [title, canvas, episode, foot] = card.children;
+  title.firstChild.className = outcome[row.outcome]?.[1] || "";
+  changeText(title.lastChild, signed(row.reward));
+  title.lastChild.classList.toggle("negative", row.reward < 0);
+  changeText(episode, `回合 ${row.episode}  ·  ${fmt(row.episode_step * run.dt)} s  ·  第 ${row.episode_step} 步`);
+  changeText(foot.firstChild, fmt(signal(row, "diagnostics", "speed_m_s")));
+  drawScene(canvas, run, poseOf(row), row.trail || [], {
+    ...options, route: row.route, preview: row.preview, focus: pageSize === 1,
+  });
+}
+
 function renderScenes() {
+  visibleCards = [];
   const all = frame?.envs || [];
   const pages = Math.max(1, Math.ceil(all.length / pageSize));
   page = Math.max(0, Math.min(page, pages - 1));
@@ -191,7 +222,6 @@ function renderScenes() {
   if (grid.children.length !== rows.length || !grid.firstChild.classList.contains("env-card")) {
     grid.replaceChildren(...rows.map(makeCard));
   }
-  const focus = pageSize === 1;
   // In the all-samples view, draw only visible canvases and one row of overscan.
   const viewport = pageSize === 100 ? grid.getBoundingClientRect() : null;
   const visible =
@@ -202,18 +232,15 @@ function renderScenes() {
     });
   rows.forEach((row, i) => {
     const card = grid.children[i];
-    const [title, canvas, episode, foot] = card.children;
     const active = row.id === selected;
     card.dataset.id = row.id;
     card.classList.toggle("selected", active);
     card.setAttribute("aria-pressed", active);
-    title.firstChild.className = outcome[row.outcome]?.[1] || "";
-    changeText(title.children[1], envName(row.id));
-    changeText(title.lastChild, signed(row.reward));
-    title.lastChild.classList.toggle("negative", row.reward < 0);
-    changeText(episode, `回合 ${row.episode}  ·  第 ${row.episode_step} 步`);
-    changeText(foot.firstChild, fmt(signal(row, "diagnostics", "speed_m_s")));
-    if (!visible || visible[i]) drawScene(canvas, run, poseOf(row), row.trail || [], { ...options, focus });
+    changeText(card.firstChild.children[1], envName(row.id));
+    if (!visible || visible[i]) {
+      visibleCards.push({ card, row });
+      drawRow(card, row);
+    }
   });
 }
 
@@ -331,9 +358,8 @@ function inspectorStructure() {
   panel.replaceChildren(values, tabs, list);
 }
 
-function renderInspector() {
-  const row = selectedRow(),
-    panel = $("inspector");
+function renderInspector(row = selectedRow()) {
+  const panel = $("inspector");
   changeText($("inspect-id"), row ? envName(row.id) : "—");
   if (!row) {
     $("env-status").replaceChildren();
@@ -341,7 +367,12 @@ function renderInspector() {
     panel.replaceChildren(node("div", "empty", "等待环境信号"));
     return;
   }
-  $("env-status").replaceChildren(badge(row.outcome));
+  const status = $("env-status");
+  const statusKey = row.outcome + "/" + frame.status;
+  if (!status.firstChild || status.dataset.key !== statusKey) {
+    status.dataset.key = statusKey;
+    status.replaceChildren(badge(row.outcome));
+  }
   if (tab !== "quick" && !run.groups[tab]) tab = "quick";
   inspectorStructure();
   const [values, , list] = panel.children;
@@ -397,7 +428,9 @@ function renderBreakdown() {
           renderBreakdown();
           changeTab("rewards");
           const list = $("inspector").lastChild;
-          const target = Array.from(list.querySelectorAll(".group-title")).find(title => title.dataset.group === key);
+          const target = Array.from(list.querySelectorAll(".group-title")).find(
+            title => title.dataset.group === key,
+          );
           if (target) list.scrollTop = target.offsetTop - list.firstChild.offsetTop;
           $("inspect-heading").closest(".panel").scrollIntoView({ block: "nearest" });
         },
@@ -552,8 +585,7 @@ function renderRecords() {
       if (index >= 0) {
         env.append(
           button(envName(row.id), () => {
-            if (!paused) togglePause();
-            seek(index);
+            review(index);
             selectEnv(row.id);
             $("scenes").scrollIntoView({ block: "start" });
           }),
@@ -755,21 +787,130 @@ function seek(index) {
   display(snapshots[index]);
 }
 
-function togglePause() {
-  paused = !paused;
-  $("pause").setAttribute("aria-pressed", paused);
-  const label = paused ? "继续画面" : "暂停画面";
-  $("pause").setAttribute("aria-label", label);
-  $("pause").title = paused ? "返回最新快照" : "暂停浏览器画面，训练将继续运行";
-  $("pause").replaceChildren(icon(paused ? "play" : "pause"), document.createTextNode(label));
-  $("timeline").hidden = !paused;
-  $("playhead").max = Math.max(0, snapshots.length - 1);
-  $("playhead").disabled = snapshots.length < 2;
-  seek(snapshots.length - 1);
+function resetClock(step) {
+  lastSample = performance.now();
+  playback.reset(step, lastSample);
+  lastPaint = 0;
 }
 
+function sampleDemo() {
+  lastSample = playback.lastTime;
+  useFrame(demo.frame(Math.floor(playback.step)));
+}
+
+function paintDemo() {
+  const step = Math.floor(playback.step);
+  let inspected;
+  for (const { card, row } of visibleCards) {
+    const current = demo.sample(row.id, step);
+    drawRow(card, current);
+    if (row.id === selected) inspected = current;
+  }
+  if (selected !== null) renderInspector(inspected || demo.sample(selected, step));
+}
+
+function playbackControls() {
+  const label = reviewing ? (run.id === "demo" ? "继续演示" : "返回最新") : "暂停画面";
+  for (const control of [$("pause"), $("scene-pause")]) {
+    control.setAttribute("aria-pressed", reviewing);
+    control.setAttribute("aria-label", label);
+    control.title = reviewing ? label : "暂停浏览器画面，训练将继续运行";
+    control.replaceChildren(icon(reviewing ? "play" : "pause"));
+  }
+  $("pause").append(label);
+  $("timeline").hidden = !reviewing;
+  $("playhead").max = Math.max(0, snapshots.length - 1);
+  $("replay").disabled = $("playhead").disabled = snapshots.length < 2;
+  $("replay").replaceChildren(icon(replaying ? "pause" : "play"), replaying ? "暂停回放" : "回放");
+  renderStatus();
+}
+
+function review(index, play = false) {
+  reviewing = true;
+  replaying = play;
+  playbackControls();
+  seek(index);
+  resetClock(frame.step);
+}
+
+function togglePause() {
+  if (!reviewing) {
+    if (run.id === "demo") {
+      playback.advance(performance.now(), run.dt);
+      sampleDemo();
+    }
+    review(snapshots.length - 1);
+  } else {
+    reviewing = replaying = false;
+    display(snapshots.at(-1));
+    resetClock(frame.step);
+    playbackControls();
+  }
+}
+
+function toggleReplay() {
+  const index = Number($("playhead").value);
+  if (!replaying && index === snapshots.length - 1) {
+    review(0, true);
+    return;
+  }
+  replaying = !replaying;
+  playback.lastTime = performance.now();
+  playbackControls();
+}
+
+function paintReplay() {
+  let index = Number($("playhead").value);
+  while (snapshots[index + 1]?.step <= playback.step) index++;
+  if (snapshots[index] !== frame) seek(index);
+  const next = snapshots[index + 1];
+  if (!next) {
+    replaying = false;
+    playbackControls();
+    return;
+  }
+  // Only smooth short, contiguous segments on the canvas. Inspector values
+  // and exported records remain the original samples, even while replaying.
+  const span = next.step - frame.step;
+  if (span <= 0 || span * run.dt > 1) return;
+  const t = (playback.step - frame.step) / span;
+  for (const { card, row } of visibleCards) {
+    const end = next.envs.find(item => item.id === row.id);
+    if (end?.episode !== row.episode || row.outcome) continue;
+    const [x, y, yaw] = poseOf(row);
+    const [u, v, heading] = poseOf(end);
+    if (![x, y, yaw, u, v, heading].every(Number.isFinite)) continue;
+    const turn = Math.atan2(Math.sin(heading - yaw), Math.cos(heading - yaw));
+    const pose = [x + (u - x) * t, y + (v - y) * t, yaw + turn * t];
+    drawScene(card.querySelector("canvas"), run, pose, [...row.trail, pose], {
+      ...options,
+      route: row.route,
+      preview: row.preview,
+      sampledPose: [x, y, yaw],
+      focus: pageSize === 1,
+    });
+  }
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  if (document.hidden || (reviewing ? !replaying : run.id !== "demo")) return;
+  const now = performance.now();
+  playback.advance(now, run.dt);
+  if (now - lastPaint < (pageSize === 1 ? 12 : pageSize === 4 ? 30 : 50)) return;
+  lastPaint = now;
+  if (replaying) paintReplay();
+  else if (now - lastSample >= run.period * 1000) sampleDemo();
+  else paintDemo();
+}
+
+document.addEventListener("visibilitychange", () => {
+  // Ignore time in a background tab instead of jumping through entire episodes.
+  playback.lastTime = performance.now();
+});
+
 function setSource(source) {
-  if (paused) togglePause();
+  reviewing = replaying = false;
   generation++;
   run = source;
   frame = null;
@@ -791,6 +932,8 @@ function setSource(source) {
   renderArchitecture();
   if (run.id === "demo") useFrame(demo.frame());
   else render();
+  resetClock(frame?.step ?? 0);
+  playbackControls();
 }
 
 function optionsForRuns() {
@@ -846,7 +989,7 @@ async function refreshRuns() {
     if (data.version !== 1) throw new Error("API version");
     runs = data.runs;
     if (run.id === "demo") reachable = true;
-    if (!manualSource && !paused && runs.length && (run.id === "demo" || runs[0].created_at > run.created_at)) {
+    if (!manualSource && !reviewing && runs.length && (run.id === "demo" || runs[0].created_at > run.created_at)) {
       setSource(runs[0]);
     }
     renderSources();
@@ -863,16 +1006,14 @@ async function tick() {
     pendingResample = null;
     message("重抽样未收到更新，请检查训练状态");
   }
-  if (!paused && run.id === "demo") {
-    useFrame(demo.frame());
-  } else if (!paused) {
+  if (!reviewing && run.id !== "demo") {
     try {
       const headers = etag ? { "If-None-Match": etag } : {};
       const result = await fetch(`api/v1/runs/${run.id}/snapshot`, { headers, cache: "no-store" });
       if (request === generation) {
         if (result.ok) {
           const data = await result.json();
-          if (request === generation && !paused) {
+          if (request === generation && !reviewing) {
             reachable = true;
             etag = result.headers.get("etag");
             useFrame(data);
@@ -886,7 +1027,7 @@ async function tick() {
     }
     renderStatus();
   }
-  setTimeout(tick, run.id === "demo" ? 250 : 500);
+  setTimeout(tick, 500);
 }
 
 $("algorithm").addEventListener("change", () => {
@@ -904,14 +1045,25 @@ $("source").addEventListener("change", () => {
   setSource(runs.find(item => item.id === key) || demo.run);
   renderSources();
 });
-$("pause").setAttribute("aria-label", "暂停画面");
 $("pause").addEventListener("click", togglePause);
-$("playhead").addEventListener("input", () => seek(Number($("playhead").value)));
+$("scene-pause").addEventListener("click", togglePause);
+$("replay").addEventListener("click", toggleReplay);
+$("playhead").addEventListener("input", () => review(Number($("playhead").value)));
+$("playback-rate").addEventListener("change", event => {
+  if (event.target.value === "live") {
+    if (reviewing) togglePause();
+    return;
+  }
+  if (replaying || (!reviewing && run.id === "demo")) playback.advance(performance.now(), run.dt);
+  playback.rate = Number(event.target.value);
+  if (!reviewing && run.id !== "demo") review(0, true);
+});
 
 $("resample").addEventListener("click", async () => {
   if (run.id === "demo") {
     demo.resample();
-    useFrame(demo.frame());
+    playback.advance(performance.now(), run.dt);
+    sampleDemo();
     message("已重新抽取 100 个演示环境");
     return;
   }
@@ -989,7 +1141,7 @@ for (const name of ["record-env", "outcome-filter"]) {
   });
 }
 function showPage(delta) {
-  if (!paused && snapshots.length) togglePause();
+  if (!reviewing && snapshots.length) togglePause();
   recordPage += delta;
   renderRecords();
   document.querySelector(".table-scroll").scrollTop = 0;
@@ -1048,4 +1200,5 @@ setSource(demo.run);
 renderSources();
 refreshRuns();
 updateNavigation();
+requestAnimationFrame(animate);
 setTimeout(tick, 250);

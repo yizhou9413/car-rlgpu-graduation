@@ -72,6 +72,19 @@
           <h2 id="scene-heading" data-icon="layers">仿真视图</h2>
           <span class="caption" id="scene-caption"></span>
           <div class="view-tools">
+            <button class="icon-btn" id="scene-pause" data-icon="pause" aria-label="暂停画面"></button>
+            <label class="rate-control">
+              <span>播放倍率</span>
+              <select id="playback-rate" aria-label="播放倍率">
+                <option value="live" hidden>实时</option>
+                <option value="0.25">0.25×</option>
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+              </select>
+            </label>
             <div class="segments" id="view-modes" role="group" aria-label="分屏模式">
               <button data-size="1" data-icon="single" aria-pressed="true" aria-label="单环境" title="单环境"></button>
               <button data-size="4" data-icon="grid" aria-pressed="false" aria-label="4 个环境" title="4 个环境"></button>
@@ -83,7 +96,7 @@
         </div>
         <div id="scene-grid" class="scene-grid"></div>
         <div id="timeline" hidden>
-          <label for="playhead">快照回看</label>
+          <button id="replay" data-icon="play">回放</button>
           <input id="playhead" type="range" min="0" value="0" aria-label="浏览已接收的快照">
           <output id="frame-step" for="playhead"></output>
         </div>

@@ -29,21 +29,22 @@ conda env create -f environment.yml
 
 ## Quick Start 🚀
 
-Run the fixed-circle experiment with PPO.
+Train the default rolling trajectory tracker with RARL. The tracker encodes vehicle feedback, local trajectory previews and measured history separately before fusing the features. See the [network and planner interface](envs/README.md).
 
 ```bash
-cd experiments/fixed_circle_iwd
-./run.sh
+python training/runners/run_rarl.py train trajectory_tracking --num-parallel 1024 --adv-groups abc
+python training/runners/run_rarl.py test trajectory_tracking --seed 408 --adv-groups abc
 ```
 
 Evaluation data is saved under `runs/<training-folder>/evaluations/<timestamp>/`.
 
 ## Environments 🌍
 
-All four runners support `fixed_circle_iwd`, `moose` and `singlelane` with the 14-DOF model. The figure-eight, state-tracking and continuous-drift modules remain separate.
+All four runners support `trajectory_tracking` (default), `fixed_circle_iwd`, `moose` and `singlelane` with the 14-DOF model. The figure-eight, state-tracking and continuous-drift modules remain separate.
 
 | Environment | Description | Code |
 |------------|-------------|------|
+| Trajectory Tracking | Follow per-vehicle rolling plans with 130 inputs by default (8 timed previews, current feedback and two motion history samples) and 9 actuator commands | [trajectory_tracking.py](envs/trajectory_tracking.py) |
 | Fixed Circle | Drift in a circular trajectory | [fixed_circle_iwd.py](envs/fixed_circle_iwd.py) |
 | Moose | Double lane change, returning to the original lane | [moose.py](envs/moose.py) |
 | Single Lane | Single lane change and stabilization | [singlelane.py](envs/singlelane.py) |
@@ -86,11 +87,11 @@ A safety violation takes precedence over success. Passing the finish threshold b
 
 ### Fixed-circle drifting with the 14-DOF model
 
-Use the same runner to train and evaluate a checkpoint. The runners default to `fixed_circle_iwd` and the `sport_sedan_ev` vehicle. Select `xcar`, `compact_ev`, `sport_sedan_ev`, `track_supercar_ev`, `luxury_suv_ev`, or `loaded_van_ev` with `--car-preset`.
+Use the same runner to train and evaluate a checkpoint. Select `fixed_circle_iwd` explicitly for this baseline. The default vehicle is `sport_sedan_ev`. Select `xcar`, `compact_ev`, `sport_sedan_ev`, `track_supercar_ev`, `luxury_suv_ev`, or `loaded_van_ev` with `--car-preset`.
 
 ```bash
-python training/runners/run_ppo.py train --num-parallel 1024 --epochs 500
-python training/runners/run_ppo.py test
+python training/runners/run_ppo.py train fixed_circle_iwd --num-parallel 1024 --epochs 500
+python training/runners/run_ppo.py test fixed_circle_iwd
 python experiments/fixed_circle_iwd/plot.py
 ```
 
@@ -106,16 +107,18 @@ Edit [presets.yaml](xcar-simulation/presets.yaml) to change a vehicle. Each 14-D
 
 At initialization, [vehicle_parameters.py](xcar-simulation/vehicle_parameters.py) validates the selected preset and builds `env.chassis` on the simulation device. Each field has one row per environment. Wheel parameters expand to FR, FL, RR, RL. Set `lateral_tyre` to `null` for radial combined slip or supply `[By, Cy, Ey]` for a separate lateral curve.
 
-The environment accepts steering in radians, four wheel torques in N·m, and four active suspension forces in N. The wheel order is front right, front left, rear right, rear left. The default solver uses two RK4 substeps per control step. Evaluation writes CSV and PTH files with the physical commands, vehicle states, and tyre and suspension diagnostics.
+The environment accepts steering in radians, four wheel torques in N·m, and four active suspension forces in N. The wheel order is front right, front left, rear right, rear left. The rolling tracker defaults to a 0.5 s planning period, 0.5 s waypoint spacing, a 10 ms control period and 5 ms RK4 integration steps. Set these independently with `--replan-period`, `--preview-dt`, `--control-dt` and `--integration-dt`. See [timing and delayed planner outputs](envs/README.md) for the request and update API. Evaluation writes CSV and PTH files with the physical commands, vehicle states, and tyre and suspension diagnostics.
 
 ### Inspecting and tuning rewards
 
-For all three tasks, `step()` returns the reward in training and evaluation. Each
+For all four tasks, `step()` returns the reward in training and evaluation. Each
 `info["reward_<group>_<term>"]` tensor holds one weighted contribution per vehicle.
 Sum these tensors to recover the step reward. The 14-DOF evaluation CSV uses the
 same column names. The PTH stores them in `columns["rewards"]` with values in
 `rewards`. These names replace the older `reward_rew_*` keys. Compare policies
 under the same reward version when interpreting episode returns.
+
+The [rolling tracker reward](envs/README.md) includes mechanical work. The table below covers the three fixed-route baselines.
 
 | Group | Lane changes | Fixed circle |
 |---|---|---|

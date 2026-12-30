@@ -90,7 +90,7 @@ class ObservedEnvironment:
             self.planned_steps *= updates
             metrics["adversary_return"] = {"label": "对手回合回报", "color": "#c54750"}
         self.scene, self.groups, self.signals = CAPTURES[args.env](env)
-        if "tracking" in self.groups:
+        if "success" in self.groups.get("tracking", {}).get("columns", ()):
             metrics["success_rate"] = {"label": "累计成功率", "color": "#188267"}
         self.random = random.Random()
         self.directory = directory / "workbench"
@@ -98,7 +98,8 @@ class ObservedEnvironment:
         self.selection = None
         self.select_rows()
         run_keys = (
-            "seed", "solver", "substeps", "epochs", "horizon", "gamma", "mlp_size_last",
+            "network", "preview_points", "preview_dt", "preview_horizon", "replan_period",
+            "seed", "solver", "dt", "integration_dt", "substeps", "epochs", "horizon", "gamma", "mlp_size_last",
             "lr_schedule", "mini_epochs", "buffer_size", "batch_size", "learning_starts",
             "adv_groups", "agent_iterations", "adversary_iterations",
         )

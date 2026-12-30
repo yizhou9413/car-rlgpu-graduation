@@ -14,6 +14,7 @@ from torch.distributions import Normal
 from torch.nn import functional as F
 
 from .vehicle_checkpoint import env_metadata, save_checkpoint
+from .vehicle_network import checkpoint_network, network_spec, make_mlp
 
 
 CHECKPOINT_FORMAT = "cleanrl_14dof_offpolicy"
@@ -57,20 +58,14 @@ class ReplayBuffer:
         return Transitions(*(storage[indices] for storage in self.data))
 
 
-def mlp(input_size, hidden_size, output_size):
-    return nn.Sequential(
-        nn.Linear(input_size, hidden_size),
-        nn.ReLU(),
-        nn.Linear(hidden_size, hidden_size),
-        nn.ReLU(),
-        nn.Linear(hidden_size, output_size),
-    )
+def mlp(input_size, hidden_size, output_size, network=None):
+    return make_mlp(input_size, output_size, (hidden_size, hidden_size), network=network)
 
 
 class SACActor(nn.Module):
-    def __init__(self, observation_size, action_size, hidden_size):
+    def __init__(self, observation_size, action_size, hidden_size, network=None):
         super().__init__()
-        self.network = mlp(observation_size, hidden_size, 2 * action_size)
+        self.network = mlp(observation_size, hidden_size, 2 * action_size, network)
 
     def forward(self, observation):
         mean, _ = self.network(observation).chunk(2, dim=-1)
@@ -87,17 +82,17 @@ class SACActor(nn.Module):
         return latent.tanh(), log_prob
 
 
-def make_actor(algorithm, observation_size, action_size, hidden_size):
+def make_actor(algorithm, observation_size, action_size, hidden_size, network=None):
     if algorithm == "sac":
-        return SACActor(observation_size, action_size, hidden_size)
-    return nn.Sequential(mlp(observation_size, hidden_size, action_size), nn.Tanh())
+        return SACActor(observation_size, action_size, hidden_size, network)
+    return nn.Sequential(mlp(observation_size, hidden_size, action_size, network), nn.Tanh())
 
 
 class TwinCritics(nn.Module):
-    def __init__(self, observation_size, action_size, hidden_size):
+    def __init__(self, observation_size, action_size, hidden_size, network=None):
         super().__init__()
-        self.q1 = mlp(observation_size + action_size, hidden_size, 1)
-        self.q2 = mlp(observation_size + action_size, hidden_size, 1)
+        self.q1 = mlp(observation_size + action_size, hidden_size, 1, network)
+        self.q2 = mlp(observation_size + action_size, hidden_size, 1, network)
 
     def forward(self, observation, action):
         inputs = torch.cat((observation, action), dim=-1)
@@ -117,7 +112,7 @@ def update_target(target, online, tau):
 
 
 class Agent:
-    def __init__(self, algorithm, observation_size, action_size, hidden_size, device, config):
+    def __init__(self, algorithm, observation_size, action_size, hidden_size, device, config, *, network=None):
         self.is_sac = algorithm == "sac"
         self.config = config
         learning_rate = config["learning_rate"]
@@ -131,8 +126,8 @@ class Agent:
             config["policy_noise"], config["noise_clip"], config["exploration_noise"],
         ) < 0:
             raise ValueError("TD3 requires positive policy_delay and nonnegative noise settings")
-        self.actor = make_actor(algorithm, observation_size, action_size, hidden_size).to(device)
-        self.critics = TwinCritics(observation_size, action_size, hidden_size).to(device)
+        self.actor = make_actor(algorithm, observation_size, action_size, hidden_size, network).to(device)
+        self.critics = TwinCritics(observation_size, action_size, hidden_size, network).to(device)
         self.target_critics = deepcopy(self.critics).requires_grad_(False)
         self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=learning_rate)
         self.critic_optimizer = torch.optim.Adam(self.critics.parameters(), lr=learning_rate)
@@ -219,7 +214,8 @@ def train(args, env, config, directory):
         observation = env.reset().float()
 
     hidden_size = 4 * args.mlp_size_last
-    agent = Agent(args.algorithm, env.num_states, env.num_actions, hidden_size, env.device, config)
+    network = network_spec(env)
+    agent = Agent(args.algorithm, env.num_states, env.num_actions, hidden_size, env.device, config, network=network)
     replay = ReplayBuffer(args.buffer_size, env.num_states, env.num_actions, env.device)
     episode_returns = observation.new_zeros(env.n)
     global_step = 0
@@ -256,6 +252,7 @@ def train(args, env, config, directory):
                 "version": CHECKPOINT_VERSION,
                 "algorithm": args.algorithm,
                 "metadata": metadata,
+                "network": network,
                 "epoch": epoch,
                 "global_step": global_step,
                 "gradient_steps": agent.updates,
@@ -294,7 +291,8 @@ def load_actor(args, env, path):
     weights = checkpoint.get("actor")
     if type(hidden_size) is not int or hidden_size <= 0 or not isinstance(weights, dict):
         raise ValueError(f"Invalid 14DOF {name} actor in checkpoint at {path}")
-    actor = make_actor(args.algorithm, env.num_states, env.num_actions, hidden_size).to(env.device)
+    network = checkpoint_network(env, checkpoint)
+    actor = make_actor(args.algorithm, env.num_states, env.num_actions, hidden_size, network).to(env.device)
     try:
         actor.load_state_dict(weights)
     except RuntimeError as exc:

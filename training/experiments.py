@@ -10,7 +10,8 @@ from .config import PROJECT_ROOT, read_yaml
 
 RUNS_ROOT = PROJECT_ROOT / "runs"
 RUN_CONFIG = "run.yaml"
-ENVIRONMENT_KEYS = ("car_preset", "solver", "substeps", "dt", "device", "seed")
+ENVIRONMENT_KEYS = ("car_preset", "solver", "substeps", "integration_dt", "dt", "device", "seed",
+                    "preview_points", "preview_dt", "preview_horizon", "replan_period")
 SELECTION_KEYS = ("config", "reproduce", "runs_dir", "run_dir", "epoch_index", "preset_config")
 
 
@@ -64,7 +65,7 @@ def resolve_evaluation(args, explicit, *, infer_task=False):
             raise ValueError(f"Experiment {directory} does not match the requested training task and algorithm")
         source = run["parameters"]
         for key in ENVIRONMENT_KEYS:
-            if key not in explicit:
+            if key not in explicit and key in source:
                 setattr(args, key, source[key])
         if args.preset_config is None and args.car_preset == source["car_preset"]:
             args.preset_config = run["vehicle"]["preset_data"]

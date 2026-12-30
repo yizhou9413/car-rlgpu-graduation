@@ -23,7 +23,7 @@ class WorkbenchTests(unittest.TestCase):
         return env
 
     def test_published_rewards_match_applied_transition(self):
-        for task in ("moose", "singlelane", "fixed_circle_iwd"):
+        for task in ("moose", "singlelane", "fixed_circle_iwd", "trajectory_tracking"):
             with self.subTest(task=task), TemporaryDirectory() as directory:
                 env = self.observe(task, directory)
                 try:
@@ -35,6 +35,13 @@ class WorkbenchTests(unittest.TestCase):
                 names = metadata["groups"]["rewards"]["columns"]
                 self.assertEqual(list(names), [key for key in info if key.startswith("reward_")])
                 self.assertEqual(snapshot["status"], "finished")
+                if task == "trajectory_tracking":
+                    self.assertNotIn("success_rate", metadata["metrics"])
+                    for row in snapshot["envs"]:
+                        self.assertEqual(row["route"], env.plans.path[row["id"], :, :2].flatten().tolist())
+                        self.assertEqual(len(row["tracking"]), len(env.tracking_columns))
+                        self.assertEqual(row["preview"], env.preview[row["id"]].flatten().tolist())
+                        self.assertEqual(metadata["scene"]["preview_times_s"], env.preview_times)
                 for row in snapshot["envs"]:
                     self.assertAlmostEqual(sum(row["rewards"]), reward[row["id"]].item(), places=5)
                     self.assertEqual(row["trail"], [row["state"][:2]])

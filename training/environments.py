@@ -2,6 +2,7 @@ from importlib import import_module
 
 
 ENV_CLASSES = {
+    "trajectory_tracking": "TrajectoryTrackingEnv",
     "fixed_circle_iwd": "FixedCircleIWDEnv",
     "moose": "MooseIWDEnv",
     "singlelane": "SingleLaneChangeStabilityIWDEnv",
@@ -15,10 +16,15 @@ def make_env(args):
     env_class = getattr(env_module, ENV_CLASSES[args.env])
     train = args.train_or_test == "train"
     num_parallel = args.num_parallel if train else 1
+    options = {}
+    if args.env == "trajectory_tracking":
+        options = {key: getattr(args, key) for key in
+                   ("preview_points", "preview_dt", "preview_horizon", "replan_period") if hasattr(args, key)}
     env = env_class(
         args.car_preset, num_parallel, args.device, vehicle_model="14dof", preset_config=args.preset_config,
-        dt=args.dt, solver=args.solver, rk4_substeps=args.substeps, random_seed=args.seed,
-        disturbance_param=(0.97, 0.03) if args.disturbed else None, train=train,
+        dt=args.dt, solver=args.solver, rk4_substeps=args.substeps,
+        integration_dt=getattr(args, "integration_dt", None), random_seed=args.seed,
+        disturbance_param=(0.97, 0.03) if args.disturbed else None, train=train, **options,
     )
     if args.randomize_tyre:
         variation = RELATIVE_TYRE_VARIATION[args.randomize_tyre]

@@ -14,6 +14,9 @@ def vehicle_capture(env, scene):
         }
         if "tracking" in headings:
             groups["tracking"] = env.tracking_signals()
+        if "route" in headings:
+            groups["preview"] = env.preview.flatten(1)
+            groups["route"] = env.plans.path[:, :, :2].flatten(1)
         if env.disturbance is not None:
             groups["disturbance"] = env.disturbance
         if env.adversary is not None:
@@ -27,6 +30,10 @@ def vehicle_capture(env, scene):
         "tyre": ("Pacejka 轮胎参数", ("B", "C", "D", "E")),
         "observation": ("策略观测", tuple(f"obs_{i}" for i in range(env.num_states))),
     }
+    if scene["type"] == "trajectory_tracking":
+        columns = tuple(f"{axis}_{i}_m" for i in range(env.plans.size) for axis in ("x", "y"))
+        headings["preview"] = ("自车系轨迹预瞄", env.preview_columns)
+        headings["route"] = ("当前参考路径", columns)
     if hasattr(env, "tracking_columns"):
         headings["tracking"] = ("轨迹跟踪与稳定性", env.tracking_columns)
     if env.disturbance is not None:
@@ -62,4 +69,15 @@ def lane_change(env):
     })
 
 
-CAPTURES = {"fixed_circle_iwd": fixed_circle, "moose": lane_change, "singlelane": lane_change}
+def trajectory_tracking(env):
+    return vehicle_capture(env, {
+        "type": "trajectory_tracking", "label": env.scene_label, "preview_times_s": env.preview_times, "lateral_limit": env.lateral_limit,
+    })
+
+
+CAPTURES = {
+    "trajectory_tracking": trajectory_tracking,
+    "fixed_circle_iwd": fixed_circle,
+    "moose": lane_change,
+    "singlelane": lane_change,
+}

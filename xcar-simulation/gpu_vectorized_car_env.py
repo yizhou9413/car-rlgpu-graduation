@@ -41,7 +41,8 @@ class GPUVectorizedCarEnv:
         *,
         vehicle_model="planar",
         preset_config=None,
-        rk4_substeps=2,
+        rk4_substeps=None,
+        integration_dt=None,
         road_z=None,
         road_z_dot=None,
         dtype=torch.float32,
@@ -59,7 +60,7 @@ class GPUVectorizedCarEnv:
         dt = float(dt)
         if not np.isfinite(dt) or dt <= 0:
             raise ValueError("dt must be positive and finite")
-        if not isinstance(rk4_substeps, int) or rk4_substeps < 1:
+        if rk4_substeps is not None and (type(rk4_substeps) is not int or rk4_substeps < 1):
             raise ValueError("rk4_substeps must be a positive integer")
         if not torch.empty((), dtype=dtype).is_floating_point():
             raise ValueError("dtype must be floating point")
@@ -73,7 +74,23 @@ class GPUVectorizedCarEnv:
         self.is_14dof = vehicle_model == "14dof"
         self.dynamics_state_dim = 24 if self.is_14dof else 6
         self.solver = solver if solver is not None else ("rk4" if self.is_14dof else "euler")
-        self.rk4_substeps = rk4_substeps
+        self.control_dt = dt
+        self.integration_dt = None
+        self.integration_steps = ()
+        if integration_dt is not None:
+            if not self.is_14dof or self.solver != "rk4":
+                raise ValueError("integration_dt requires the 14-DOF RK4 solver")
+            if rk4_substeps is not None:
+                raise ValueError("Set either integration_dt or rk4_substeps")
+            if not np.isfinite(integration_dt) or not 0 < integration_dt <= dt:
+                raise ValueError("integration_dt must be positive and no larger than control_dt")
+        if self.is_14dof and self.solver == "rk4":
+            # Keep control boundaries exact even when the nominal step does not divide dt.
+            h = float(integration_dt) if integration_dt is not None else dt / (rk4_substeps or 2)
+            count = max(1, int(np.ceil(dt / h - 1e-12)))
+            self.integration_dt = h
+            self.integration_steps = (h,) * (count - 1) + (dt - (count - 1) * h,)
+        self.rk4_substeps = len(self.integration_steps) or rk4_substeps or 2
         self.num_states = self.dynamics_state_dim
         space_dtype = np.float64 if dtype == torch.float64 else np.float32
         self.box_class = Box
@@ -302,8 +319,7 @@ class GPUVectorizedCarEnv:
         if self.solver == "euler":
             return s + self.dt * self.dynamics(t, s)
         if self.is_14dof and self.solver == "rk4":
-            h = self.dt / self.rk4_substeps
-            for _ in range(self.rk4_substeps):
+            for h in self.integration_steps:
                 k1 = self.dynamics(t, s)
                 k2 = self.dynamics(t + h / 2, s + (h / 2) * k1)
                 k3 = self.dynamics(t + h / 2, s + (h / 2) * k2)

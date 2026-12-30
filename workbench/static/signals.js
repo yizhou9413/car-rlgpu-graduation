@@ -1,4 +1,18 @@
 const signalLabels = {
+  reference_x_m: "参考 X · m",
+  curvature_m_inv: "参考曲率 · 1/m",
+  target_speed_m_s: "目标车速 · m/s",
+  speed_error_m_s: "车速误差 · m/s",
+  drive_work_j: "轮端绝对功 · J",
+  suspension_work_j: "悬架绝对功 · J",
+  external_plan: "外部参考",
+  plan_updates: "轨迹更新次数",
+  remaining_s: "剩余参考时间 · s",
+  plan_age_s: "计划已用时间 · s",
+  control_time_s: "回合控制时间 · s",
+  plan_delay_s: "规划延迟 · s",
+  planner_due: "规划更新时刻",
+  remaining_m: "剩余参考长度 · m",
   reference_y_m: "参考 Y · m",
   reference_yaw_rad: "参考航向 · rad",
   lateral_error_m: "横向误差 · m",
@@ -85,6 +99,11 @@ const wheelNames = { fr: "右前", fl: "左前", rr: "右后", rl: "左后" };
 
 function labelOf(name) {
   if (signalLabels[name]) return signalLabels[name];
+  const preview = name.match(/^preview_(\d+)_(.+)$/);
+  if (preview) {
+    const labels = { x_m: "前向 · m", y_m: "左向 · m", sin_yaw: "航向 sin", cos_yaw: "航向 cos", valid: "有效" };
+    return `点 ${preview[1]} · ${labels[preview[2]] || signalLabels[preview[2]] || preview[2]}`;
+  }
   if (name.startsWith("obs_")) return "观测量 " + name.slice(4);
   if (name.startsWith("pro_")) return labelOf(name.slice(4));
   if (name.startsWith("raw_")) return labelOf(name.slice(4)).split(" · ")[0] + " · 归一化";
@@ -94,6 +113,8 @@ function labelOf(name) {
 }
 const shortGroups = {
   tracking: "跟踪",
+  route: "路径",
+  preview: "预瞄",
   protagonist: "主角",
   adversary: "对抗",
   adversary_raw: "对手",
@@ -111,9 +132,12 @@ const rewardGroups = {
   drift: "漂移控制",
   ride: "车身姿态",
   control: "执行器",
+  energy: "机械功耗",
   terminal: "终止奖励",
 };
 const terms = {
+  drive: "轮端做功",
+  suspension: "悬架做功",
   progress: "前进量",
   lateral: "横向误差",
   heading: "航向误差",
@@ -158,7 +182,8 @@ function signalMetrics(run, signal) {
     result["env_" + key] = { label: label + " · " + unit, read: row => signal(row, group, key) };
   }
   if (run.groups.tracking) {
-    for (const key of ["lateral_error_m", "heading_error_rad", "lltr_front", "lltr_rear"]) {
+    for (const key of ["lateral_error_m", "heading_error_rad", "target_speed_m_s", "speed_error_m_s", "curvature_m_inv", "lltr_front", "lltr_rear"]) {
+      if (!run.groups.tracking.columns.includes(key)) continue;
       result["env_" + key] = { label: labelOf(key), read: row => signal(row, "tracking", key) };
     }
   }
